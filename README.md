@@ -350,7 +350,7 @@ of this build, and neither is anything specific to one person's setup.
 
 ## Author
 
-**eres2k** (Erwin Esener) — <erwin.esener@gmail.com>
+**eres2k** (Erwin Esener) — [github.com/eres2k](https://github.com/eres2k)
 [github.com/eres2k](https://github.com/eres2k) ·
 [Issues](https://github.com/eres2k/TricorderAgent/issues)
 
