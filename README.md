@@ -17,8 +17,8 @@ vanilla browser JavaScript. Clone it, run `node server.js`, open a tab.
 
 |  |  |  |  |
 |:--|:--|:--|:--|
-| **~100 tok/s** | **40** tools | **256K** context | **0** dependencies |
-| Qwen3.8-27B on an RTX 5090 | across eight categories | native window | Node stdlib only |
+| **~100 tok/s** | **50** tools | **256K** context | **0** dependencies |
+| Qwen3.8-27B on an RTX 5090 | across nine categories | native window | Node stdlib only |
 
 ```bash
 git clone https://github.com/eres2k/TricorderAgent.git
@@ -47,7 +47,7 @@ dependencies.
 |---|---|
 | **Files** | read, write, edit, glob, grep — plus PDF/DOCX/XLSX text extraction and zip handling |
 | **Shell** | run commands with live streaming output |
-| **Web** | search, fetch pages, scrape structured data, cross-check claims against multiple sources |
+| **Web** | search (DuckDuckGo out of the box, or your own SearXNG, or Brave), read long pages passage by passage, scrape structured data, cross-check claims against multiple sources |
 | **Code** | run Python/Node/Bash in a throwaway, network-isolated Docker container |
 | **Git** | status, diff, commit, branch, merge — on local repositories |
 | **Browser** | drive headless Chromium: navigate, click, type, read the page visually |
@@ -59,7 +59,18 @@ dependencies.
 | **Sub-agents** | spawn background agents for long work and collect their results |
 
 It plans before it acts, asks before it writes files or runs commands (you can
-turn that off), and shows you every tool call as it happens.
+turn that off), and shows you every tool call as it happens. When a decision is
+yours, it asks with buttons instead of guessing.
+
+And it checks itself, because a local model needs that more than a large one:
+
+- **Code it writes is parsed** before the reply is delivered. A syntax error
+  goes back to the model to fix, and if it stays broken, the reply says so.
+- **Claims are checked against the tool calls.** "I sent the email" without a
+  `send_email` call gets one correction round, then a visible note.
+- **A reply cut off at its limit says so**, instead of just ending.
+- **Deleting, killing and formatting always ask**, even when you have allowed
+  everything else for the session.
 
 ---
 
@@ -185,12 +196,24 @@ also the risk. The defaults are chosen for a laptop you are the only user of:
   directory. Widen it deliberately with `ALLOWED_PATHS`, or `ALLOW_HOME=true`.
 - **Credential files stay off limits** even inside an allowed root: `.ssh`,
   `.aws`, `.gnupg`, `.npmrc`, `.git-credentials`, `.env` files, private keys.
-- **There is no login by default.** Set `SITE_PW` in `.env` before you point a
-  domain, a tunnel, or an untrusted network at this server. It gates the app,
-  the model proxy, and previews alike.
+- **It listens on this computer only** until you set a password. With `SITE_PW`
+  set it is reachable from your network too, and the password gates the app,
+  the model proxy, and previews alike. `BIND_HOST` overrides either.
+- **Other websites cannot use it.** A page open in the same browser can send
+  requests to localhost. Requests that did not come from this app are refused,
+  and so are host names it does not know.
+- **Wrong passwords lock an address out** for 15 minutes after five tries.
+- **Commands do not see your secrets.** Variables that look like a password,
+  token or key are left out of the environment that commands run in.
 - **Shell access can be removed** entirely with `SHELL_ENABLED=false`.
 - **File writes and shell commands ask first**, in the chat, showing you the
-  exact arguments. Turn it off in Settings once you trust it.
+  exact arguments. Turn it off in Settings once you trust it. Commands that
+  delete, kill or format something keep asking, and work that runs without you
+  skips them and tells you which.
+
+None of this is a jail. A command runs with your account's rights, so the file
+sandbox covers the file tools, not what a shell command does. And a page served
+under `/preview/` shares this app's origin, so open only previews you trust.
 
 If you put this on the internet: set `SITE_PW`, put HTTPS in front of it, and
 consider `SHELL_ENABLED=false` and `CODE_EXEC_ENABLED=false`.
@@ -215,11 +238,18 @@ is the hands: it executes tools, holds memory and scheduled tasks on disk, and
 proxies the model so the browser never fights CORS and never sees an API key.
 
 ```
-├── server.js               the whole server — one file, sectioned, with a map at the top
+├── server.js               the server — sectioned, with a map at the top
 ├── server/
 │   ├── tools/              extended tools, one self-contained module each
 │   ├── backends.js         LM Studio / llama.cpp / Ollama detection
 │   ├── model-profiles.js   what each model needs — quants, context, sampling, launch flags
+│   ├── net-guard.js        who may talk to this server
+│   ├── destructive.js      which tool calls delete something and must ask
+│   ├── command-policy.js   which command lines are accepted
+│   ├── exec-env.js         the environment commands run in, without your secrets
+│   ├── web-research.js     search, page reading and their cache
+│   ├── web-http.js · web-rank.js · web-sources.js · html-text.js
+│   ├── file-edit.js        places an edit, or says where the text really is
 │   ├── preview-proxy.js    re-serves dev_server previews behind the site login
 │   └── durable-stream.js   generations that survive a dropped connection
 ├── index.html              the app shell
@@ -228,9 +258,11 @@ proxies the model so the browser never fights CORS and never sees an API key.
 │   ├── llm.js              the agent loop — streaming, tools, context, memory
 │   ├── llm-tools/          tool schemas the model sees, one file per category
 │   ├── app.js              the UI
+│   ├── canvas-shim.js      lets sandboxed previews use storage, and nothing else of yours
 │   ├── setup.js            the first-run guide
 │   └── markdown.js         reply rendering
 ├── tests/                  node:test, no test framework to install
+├── CHANGELOG.md
 ├── docs/                   the project page — GitHub Pages serves this
 │   ├── index.html          the overview, standalone and self-contained
 │   └── screenshot.png
@@ -259,12 +291,16 @@ The settings you're most likely to touch. See `.env.example` for all of them.
 | `PORT` | `3000` | Server port. Set it and it is pinned — busy means an error. Leave it unset and a busy 3000 steps to 3001, 3002, … |
 | `LLM_BASE_URL` | `http://127.0.0.1:1234` | Your model server root (no `/v1`) |
 | `LLM_MODEL` | `auto` | Model id, or `auto` for whatever is loaded |
-| `SITE_PW` | — | Password for the whole site. Empty = no login |
+| `SITE_PW` | — | Password for the whole site. Empty = no login, and this computer only |
+| `BIND_HOST` | see above | Address to listen on. In a container, set `0.0.0.0` |
+| `ALLOWED_ORIGINS` | — | Other web apps that may call the API, comma-separated |
 | `TRICORDER_WORKSPACE` | `~/tricorder-agent-workspace` | Where file tools work |
 | `ALLOWED_PATHS` | — | Extra directories the agent may touch (`:`-separated) |
 | `ALLOW_HOME` | `false` | Grant the whole home directory |
 | `SHELL_ENABLED` | `true` | `false` removes `run_command` entirely |
 | `CODE_EXEC_ENABLED` | `true` | Docker sandbox for `code_exec` |
+| `SEARXNG_URL` | — | Your own SearXNG as the search provider |
+| `BRAVE_SEARCH_API_KEY` | — | Brave as the search provider |
 | `PUBLIC_URL` | — | Public origin, for shareable preview links |
 | `SMTP_HOST` | — | Mail relay for `send_email`. Empty = the tool stays inert |
 | `SMTP_USER` / `SMTP_PASS` | — | Credentials. Gmail needs an App Password |
@@ -331,6 +367,10 @@ Start with `npm run doctor` — it diagnoses the first three of these directly.
 | "no model server" | Is LM Studio / llama.cpp / Ollama actually running? Click the status pill to retry. |
 | It chats but never uses tools | The model has no tool-calling support, or llama.cpp was started without `--jinja`. |
 | Images are ignored | The vision tower isn't loaded. On llama.cpp, pass `--mmproj`. |
+| "Unknown host name …" or "Requests from … are not accepted" | You reach it under a name it does not know. Set `PUBLIC_URL`, or add the name to `ALLOWED_HOSTS`. |
+| My phone cannot reach it any more | Without a password it only answers this computer. Set `SITE_PW`. |
+| Writing files is much slower than chatting | llama.cpp samples tool arguments under a grammar. Turn on "Send tool calls as text" in Settings. |
+| Web search fails with "blocked" | DuckDuckGo limits bursts. Wait a minute, or point `SEARXNG_URL` at your own instance. |
 | Every effort tier thinks as hard as MAX | The backend is dropping `reasoning_effort`. On llama.cpp it only reaches the model through the chat template, which needs `--jinja`. |
 | "Access denied … outside the allowed directories" | Working. Add the directory to `ALLOWED_PATHS` if you meant it. |
 | `code_exec` fails | Docker isn't running. Everything else still works. |
@@ -338,6 +378,18 @@ Start with `npm run doctor` — it diagnoses the first three of these directly.
 | Replies are slow | Normal for a 27B model on modest hardware. Add the MTP draft model, try a smaller quant, or lower the effort setting in the composer. |
 | Model dropdown is empty | Nothing is loaded in the backend — load a model, then reopen Settings. |
 | The agent picked your embedding model | `LLM_MODEL=auto` takes whatever the backend lists first. Pin the id, or let `npm run setup` rank them. |
+
+---
+
+## Updating
+
+```bash
+git pull
+npm start
+```
+
+Coming from 1.0.0? Read the [changelog](CHANGELOG.md) first: it closes security
+holes, and without a password the server now answers this computer only.
 
 ---
 
@@ -350,8 +402,7 @@ of this build, and neither is anything specific to one person's setup.
 
 ## Author
 
-**eres2k** (Erwin Esener) — [github.com/eres2k](https://github.com/eres2k)
-[github.com/eres2k](https://github.com/eres2k) ·
+**eres2k** (Erwin Esener) — [github.com/eres2k](https://github.com/eres2k) ·
 [Issues](https://github.com/eres2k/TricorderAgent/issues)
 
 ## License

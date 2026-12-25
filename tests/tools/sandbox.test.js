@@ -71,6 +71,8 @@ test('the sandbox allows the workspace and refuses everything else', async (t) =
             ...process.env,
             PORT: String(port),
             TRICORDER_WORKSPACE: workspace,
+            HOME: workspace, // memory and logs belong to the test, not to whoever runs it
+            USERPROFILE: workspace,
             ALLOWED_PATHS: extra,
             ALLOW_HOME: 'false',
             LOG_LEVEL: 'ERROR',
@@ -118,6 +120,25 @@ test('the sandbox allows the workspace and refuses everything else', async (t) =
         const env = await readFile(port, path.join(extra, '.env'));
         assert.ok(env.error, 'a .env inside an allowed root must still be refused');
         assert.ok(!String(JSON.stringify(env)).includes('hunter2'));
+    });
+
+    await t.test('the document and archive tools stay inside as well', async () => {
+        const call = async (name, args) => JSON.parse((await post(port, '/api/tools/execute', {
+            tool_calls: [{ id: 'd', type: 'function', function: { name, arguments: JSON.stringify(args) } }],
+        })).results[0].output);
+        for (const [name, args] of [
+            ['read_document', { path: '/etc/hostname' }],
+            ['list_archive', { path: '/etc/hostname' }],
+            ['extract_archive_file', { path: '/etc/hostname', entry: 'x' }],
+            ['read_document', { path: path.join(extra, '.ssh', 'id_rsa') }],
+        ]) assert.match(String((await call(name, args)).error), /Access denied/, `${name} ${args.path}`);
+    });
+
+    await t.test('the image proxy refuses private hosts', async () => {
+        const status = await new Promise((resolve, reject) => http.get(
+            { hostname: '127.0.0.1', port, path: `/api/img-proxy?url=${encodeURIComponent(`http://127.0.0.1:${port}/js/app.js`)}` },
+            (res) => { res.resume(); resolve(res.statusCode); }).on('error', reject));
+        assert.equal(status, 403);
     });
 
     await t.test('refuses writes outside the sandbox too', async () => {

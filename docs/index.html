@@ -366,7 +366,7 @@ footer a { color: var(--ink-dim); }
         <p class="d">Roughly ten times faster than you read. Hardware-bound — see the notes.</p>
       </div>
       <div class="card alt">
-        <span class="v">40</span>
+        <span class="v">50</span>
         <span class="k">Tools</span>
         <p class="d">Files, web, shell, code, browser, memory, tasks, sub-agents.</p>
       </div>
@@ -504,12 +504,12 @@ npm start</pre>
   <section>
     <div class="sec-head">
       <h2>What it can actually do</h2>
-      <p>40 tools the model can call, by category.</p>
+      <p>50 tools the model can call: 41 by category, and nine modules.</p>
     </div>
     <div class="bars">
       <div class="bar-row"><span class="lbl">Files</span><div class="track"><div class="fill" style="width:100%;animation-delay:.00s"></div></div><span class="n">10</span></div>
       <div class="bar-row"><span class="lbl">Tasks &amp; cron</span><div class="track"><div class="fill" style="width:80%;animation-delay:.06s"></div></div><span class="n">8</span></div>
-      <div class="bar-row"><span class="lbl">Sub-agents</span><div class="track"><div class="fill" style="width:60%;animation-delay:.12s"></div></div><span class="n">6</span></div>
+      <div class="bar-row"><span class="lbl">Sub-agents</span><div class="track"><div class="fill" style="width:70%;animation-delay:.12s"></div></div><span class="n">7</span></div>
       <div class="bar-row"><span class="lbl">Web</span><div class="track"><div class="fill" style="width:50%;animation-delay:.18s"></div></div><span class="n">5</span></div>
       <div class="bar-row"><span class="lbl">Browser</span><div class="track"><div class="fill" style="width:40%;animation-delay:.24s"></div></div><span class="n">4</span></div>
       <div class="bar-row"><span class="lbl">System</span><div class="track"><div class="fill" style="width:40%;animation-delay:.30s"></div></div><span class="n">4</span></div>
@@ -517,8 +517,8 @@ npm start</pre>
       <div class="bar-row"><span class="lbl">Code exec</span><div class="track"><div class="fill" style="width:10%;animation-delay:.42s"></div></div><span class="n">1</span></div>
     </div>
     <p class="bars-note">
-      Plus <b>8</b> server-side modules — git, SQLite, archives, RSS, linting, dev server, process
-      control and <b>email</b> — and up to <b>15</b> tool rounds per turn at the deepest effort tier.
+      Plus <b>9</b> server-side modules — git, SQLite, archives, RSS, linting, syntax checks, dev server,
+      process control and <b>email</b> — and up to <b>15</b> tool rounds per turn at the deepest effort tier.
     </p>
   </section>
 
@@ -550,15 +550,15 @@ npm start</pre>
       <div class="card">
         <dt>On the sharp edges</dt>
         <dd>This is an agent with a shell on your machine. Files are sandboxed to a workspace,
-            credential files are refused, and there is no login until you set one. Set a password
-            before exposing it beyond localhost.</dd>
+            credential files are refused, and it answers only this computer until you set a password.
+            Deleting something always asks first.</dd>
       </div>
     </dl>
   </section>
 
   <footer>
     <span>MIT licensed</span><span>·</span>
-    <span>204 tests</span><span>·</span>
+    <span>469 tests</span><span>·</span>
     <span>Node 20+</span><span>·</span>
     <span>One command to install</span><span>·</span>
     <span>LM Studio · llama.cpp · Ollama</span><span>·</span>

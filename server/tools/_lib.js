@@ -23,6 +23,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
+const { childEnv } = require('../exec-env');
 
 const IS_WINDOWS = os.platform() === 'win32';
 const HOME_DIR = os.homedir();
@@ -160,7 +161,7 @@ function execFileP(file, args = [], opts = {}) {
         let killed = false;
         let child;
         try {
-            child = spawn(file, args, { cwd: opts.cwd, env: opts.env || process.env, windowsHide: true });
+            child = spawn(file, args, { cwd: opts.cwd, env: opts.env || childEnv(), windowsHide: true });
         } catch (e) {
             reject(new ToolError(`Failed to launch ${file}: ${e.message}`, 'BINARY_NOT_FOUND', { file }));
             return;
@@ -266,7 +267,7 @@ function killPyWorker() {
 function startPyWorker(bin) {
     let child;
     try {
-        child = spawn(bin, ['-c', WORKER_PY], { env: process.env, windowsHide: true });
+        child = spawn(bin, ['-c', WORKER_PY], { env: childEnv(), windowsHide: true });
     } catch {
         return null;
     }

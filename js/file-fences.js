@@ -7,7 +7,7 @@
    to broken escaping, size-capped), the model writes it as a normal fenced
    code block whose info line carries the target path:
 
-       ```html file=~/tricorder-workspace/code/page.html
+       ```html file=~/tricorder-agent-workspace/code/page.html
        <!DOCTYPE html>
        ...
        ```

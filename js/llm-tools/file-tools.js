@@ -64,11 +64,11 @@ TricorderNativeTools.register([
         type: 'function',
         function: {
             name: 'write_file',
-            description: 'Write text content to a file on disk. Creates parent directories if needed. Overwrites existing content unless append=true. Prefer writing to ~/tricorder-workspace/ (code/, data/, downloads/, scratch/). LARGE files (over ~100 lines / ~12000 chars): deliver as SEVERAL sequential calls — first call writes the opening chunk (append omitted), each following call continues EXACTLY where the previous chunk ended with append=true. Oversized single calls are still written but are slow and fragile; truly huge ones (>~400KB) are rejected.',
+            description: 'Write text content to a file on disk. Creates parent directories if needed. Overwrites existing content unless append=true. Prefer writing to ~/tricorder-agent-workspace/ (code/, data/, downloads/, scratch/). LARGE files (over ~100 lines / ~12000 chars): deliver as SEVERAL sequential calls — first call writes the opening chunk (append omitted), each following call continues EXACTLY where the previous chunk ended with append=true. Oversized single calls are still written but are slow and fragile; truly huge ones (>~400KB) are rejected.',
             parameters: {
                 type: 'object',
                 properties: {
-                    path: { type: 'string', description: 'Absolute path to the file to write (prefer ~/tricorder-workspace/)' },
+                    path: { type: 'string', description: 'Absolute path to the file to write (prefer ~/tricorder-agent-workspace/)' },
                     content: { type: 'string', description: 'The text content to write' },
                     append: { type: 'boolean', description: 'If true, append content to the end of the file instead of overwriting. Use for every chunk after the first when writing a large file in pieces.' }
                 },

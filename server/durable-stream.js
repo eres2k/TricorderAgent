@@ -72,6 +72,7 @@ class GenerationSession {
         this.firstSeq = 0;            // low-water mark held in `frames`
         this.frames = [];             // ring of { seq, type, data }
         this.text = '';               // recoverable assistant-text floor
+        this.reasoning = '';          // the thinking channel, kept apart from the answer
         this.finishReason = null;
         this.error = null;
         this.subscribers = new Set(); // Set<(frame) => void>
@@ -153,7 +154,7 @@ class GenerationSession {
     snapshot() {
         return {
             generationId: this.generationId, chatId: this.chatId, status: this.status,
-            seq: this.seq, text: this.text, finishReason: this.finishReason, error: this.error,
+            seq: this.seq, text: this.text, reasoning: this.reasoning, finishReason: this.finishReason, error: this.error,
             updatedAt: this.updatedAt,
         };
     }
@@ -170,6 +171,10 @@ class GenerationSession {
             const choice = parsed.choices && parsed.choices[0];
             const delta = choice && choice.delta && choice.delta.content;
             if (typeof delta === 'string') this.text += delta;
+            // A thinking model sends its reasoning on a channel of its own. Without
+            // it, a reply interrupted while still thinking came back empty.
+            const think = choice && choice.delta && (choice.delta.reasoning_content ?? choice.delta.reasoning ?? choice.delta.thinking);
+            if (typeof think === 'string') this.reasoning += think;
             if (choice && choice.delta && choice.delta.tool_calls) this._toolCallSeen = true;
             if (choice && choice.finish_reason) this.finishReason = choice.finish_reason;
         } catch { /* non-JSON keepalive or partial — ignore for the text floor */ }
@@ -198,7 +203,7 @@ class GenerationSession {
         this._lastCheckpoint = Date.now();
         this.store.save(this.generationId, {
             generationId: this.generationId, chatId: this.chatId, status: this.status,
-            seq: this.seq, text: this.text, finishReason: this.finishReason, error: this.error,
+            seq: this.seq, text: this.text, reasoning: this.reasoning, finishReason: this.finishReason, error: this.error,
             createdAt: this.createdAt, updatedAt: this.updatedAt, final,
         });
     }
@@ -269,7 +274,7 @@ function createDurableManager(opts = {}) {
         if (!disk) return null;
         return {
             generationId: id, chatId: disk.chatId || null, status: disk.status,
-            seq: disk.seq, text: disk.text, finishReason: disk.finishReason || null,
+            seq: disk.seq, text: disk.text, reasoning: disk.reasoning || '', finishReason: disk.finishReason || null,
             error: disk.error || null, updatedAt: disk.updatedAt,
         };
     }

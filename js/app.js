@@ -10,12 +10,16 @@
        onChunk(delta, fullText)   — the reply as it streams
        onStatus({ phase, ... })   — connecting | thinking | generating |
                                     tool_progress | file_stream | done |
-                                    error | aborted | compressing
+                                    error | aborted | compressing |
+                                    model_switched
      TricorderLLM.setToolApprovalHandler(fn)
-       fn({ id, name, args }) → true | false | 'always'
+       fn({ id, name, args, destructive, signal }) → true | false | 'always'
+     TricorderLLM.setAskQuestionsHandler(fn)
+       fn({ questions, signal }) → { answers: [{ selected, custom }] }
+                                   | { skipped: true }
 
-   Sections: STATE · MESSAGES · TOOLS · APPROVALS · SEND · STATUS ·
-             PANEL · SETTINGS · HISTORY · MEMORY · TASKS · BOOT
+   Sections: STATE · MESSAGES · TOOLS · APPROVALS · QUESTIONS · SEND ·
+             STATUS · PANEL · SETTINGS · HISTORY · MEMORY · TASKS · BOOT
    ============================================ */
 
 (function () {
@@ -107,6 +111,34 @@
         if (dom.welcome) dom.welcome.hidden = true;
     }
 
+    // Render into `el`, keeping every block that did not change. Replacing the
+    // whole reply on each streamed chunk restarted the scripts of a finished
+    // canvas dozens of times a second and dropped any text selection.
+    const renderedFrom = new WeakMap(); // node → the markup it was made from
+    function renderInto(el, text) {
+        const tpl = document.createElement('template');
+        tpl.innerHTML = TricorderMarkdown.render(text);
+        const next = [...tpl.content.childNodes];
+        const source = next.map((n) => n.outerHTML || n.textContent);
+        let keep = 0;
+        while (keep < next.length && el.childNodes[keep] && renderedFrom.get(el.childNodes[keep]) === source[keep]) keep++;
+        while (el.childNodes.length > keep) el.lastChild.remove();
+        for (let i = keep; i < next.length; i++) {
+            renderedFrom.set(next[i], source[i]);
+            el.appendChild(next[i]);
+        }
+    }
+
+    // A line under the running reply that is about the reply, not part of it.
+    function addNote(text) {
+        if (!live) return;
+        const note = document.createElement('div');
+        note.className = 'turn-note';
+        note.textContent = text;
+        live.md.after(note);
+        scrollDown();
+    }
+
     function addMessage(role, text, { html = false } = {}) {
         hideWelcome();
         const wrap = document.createElement('div');
@@ -151,6 +183,8 @@
             md: wrap.querySelector('.md'),
             text: '',
             startedAt: Date.now(),
+            stopped: false,
+            toolEvents: [], // { name, ok } — what really ran, for the claim check
         };
         // The first token of a 27B at depth can be seconds away. Until then the
         // card is empty and the app looks hung, which is the one impression a
@@ -166,8 +200,8 @@
         live.settle();
         live.phase.textContent = '';
         // An empty reply with no tool activity would render as a blank card.
-        if (!live.text.trim() && !live.tools.children.length) {
-            live.md.innerHTML = '<em style="color:var(--text-dim)">No reply.</em>';
+        if (!live.text.trim() && (live.stopped || !live.tools.children.length)) {
+            live.md.innerHTML = `<em style="color:var(--text-dim)">${live.stopped ? 'Stopped.' : 'No reply.'}</em>`;
         }
         // Collapse the thinking block once the answer is there.
         if (live.think) {
@@ -193,7 +227,7 @@
         row = document.createElement('div');
         row.className = 'tool running';
         row.innerHTML = `
-            <span class="spin">◍</span>
+            <span class="tool-icon spin">◍</span>
             <span class="tool-name"></span>
             <span class="tool-arg"></span>
             <span class="tool-state">running</span>`;
@@ -232,37 +266,40 @@
     function onToolEvent(status) {
         const id = status.tool_call_id || status.tool || 'tool';
         const row = toolRow(id, status.tool);
-        const spin = row.querySelector('.spin');
         const arg = row.querySelector('.tool-arg');
         const state = row.querySelector('.tool-state');
+        const look = (cls, icon) => {
+            const el = row.querySelector('.tool-icon');
+            row.className = `tool ${cls}`;
+            el.classList.toggle('spin', cls === 'running');
+            el.textContent = icon;
+        };
 
         switch (status.kind) {
             case 'start':
+                look('running', '◍');
+                state.textContent = 'running';
                 if (status.args) arg.textContent = argPreview(status.args);
                 break;
             case 'progress':
-                if (status.message) state.textContent = String(status.message).slice(0, 40);
+                if (status.awaitingApproval) {
+                    // Blocked on a person, not on the machine.
+                    look('waiting', '⏸');
+                    state.textContent = 'waiting for you';
+                } else if (status.message) state.textContent = String(status.message).slice(0, 40);
                 else if (status.bytes) state.textContent = `${Math.round(status.bytes / 1024)} KB`;
                 break;
             case 'heartbeat':
                 state.textContent = `${Math.round((status.elapsedMs || 0) / 1000)}s`;
                 break;
-            case 'waiting':
-                row.className = 'tool waiting';
-                spin.classList.remove('spin');
-                spin.textContent = '⏸';
-                state.textContent = 'needs approval';
-                break;
             case 'done':
-                row.className = 'tool ok';
-                spin.classList.remove('spin');
-                spin.textContent = '✓';
+                look('ok', '✓');
+                live.toolEvents.push({ name: status.tool, ok: true });
                 state.textContent = status.elapsedMs ? `${(status.elapsedMs / 1000).toFixed(1)}s` : 'done';
                 break;
             case 'error':
-                row.className = 'tool fail';
-                spin.classList.remove('spin');
-                spin.textContent = '✗';
+                look('fail', '✗');
+                live.toolEvents.push({ name: status.tool, ok: false });
                 state.textContent = String(status.error || 'failed').slice(0, 60);
                 break;
         }
@@ -273,32 +310,133 @@
     /* ── APPROVALS ─────────────────────────────────────────────────────── */
 
     // Resolves to true (run it), false (refuse), or 'always' (stop asking).
-    function askApproval({ name, args }) {
+    // A `destructive` call ({ what, command }) is asked about every time, so it
+    // offers no "all this session".
+    function askApproval({ name, args, destructive, signal }) {
         return new Promise((resolve) => {
             beep('alert');
             const card = document.createElement('div');
-            card.className = 'approval';
+            card.className = destructive ? 'approval destructive' : 'approval';
             const detail = args && typeof args === 'object'
                 ? JSON.stringify(args, null, 2).slice(0, 4000)
                 : String(args || '');
             card.innerHTML = `
-                <h4>Allow <code>${TricorderMarkdown.escapeHtml(name)}</code>?</h4>
+                <h4>${destructive
+                    ? `This ${TricorderMarkdown.escapeHtml(destructive.what)}. Allow <code>${TricorderMarkdown.escapeHtml(name)}</code>?`
+                    : `Allow <code>${TricorderMarkdown.escapeHtml(name)}</code>?`}</h4>
                 <pre></pre>
                 <div class="approval-btns">
-                    <button class="btn btn-primary" data-verdict="yes">Allow</button>
-                    <button class="btn" data-verdict="always">Allow all this session</button>
+                    <button class="btn ${destructive ? 'danger' : 'btn-primary'}" data-verdict="yes">Allow${destructive ? ' this once' : ''}</button>
+                    ${destructive ? '' : '<button class="btn" data-verdict="always">Allow all this session</button>'}
                     <button class="btn danger" data-verdict="no">Refuse</button>
                 </div>`;
             card.querySelector('pre').textContent = detail;
             dom.approvals.appendChild(card);
             scrollDown(true);
 
+            const close = (verdict) => { card.remove(); resolve(verdict); };
             card.addEventListener('click', (ev) => {
                 const verdict = ev.target.dataset && ev.target.dataset.verdict;
-                if (!verdict) return;
-                card.remove();
-                resolve(verdict === 'always' ? 'always' : verdict === 'yes');
+                if (verdict) close(verdict === 'always' ? 'always' : verdict === 'yes');
             });
+            // Stop, or a new chat, while the card is open: the engine is waiting
+            // for this promise and would otherwise wait for ever.
+            if (signal) signal.addEventListener('abort', () => close(false), { once: true });
+        });
+    }
+
+    /* ── QUESTIONS ─────────────────────────────────────────────────────── */
+
+    // The model has come to a fork it cannot settle on its own. One card, up to
+    // three questions, each a row of buttons plus a field for another answer.
+    // The turn waits; the answers go back to the model as a tool result.
+    function askQuestions({ questions, signal }) {
+        return new Promise((resolve) => {
+            beep('alert');
+            const card = document.createElement('div');
+            card.className = 'approval ask';
+            const heading = document.createElement('h4');
+            heading.textContent = questions.length > 1 ? 'The agent has questions' : 'The agent has a question';
+            card.appendChild(heading);
+            const close = (outcome) => { card.remove(); resolve(outcome); };
+
+            // One tap is enough when there is a single thing to pick.
+            const oneTap = questions.length === 1 && !questions[0].multiSelect;
+            const parts = questions.map((q) => {
+                const block = document.createElement('div');
+                block.className = 'ask-q';
+                const text = document.createElement('p');
+                text.textContent = q.question;
+                const options = document.createElement('div');
+                options.className = 'ask-options';
+                const picked = new Set();
+                const other = document.createElement('input');
+                other.type = 'text';
+                other.placeholder = q.options.length ? 'Something else…' : 'Your answer';
+                other.setAttribute('aria-label', `Other answer: ${q.question}`);
+                const buttons = q.options.map((option) => {
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.className = 'ask-option';
+                    button.setAttribute('aria-pressed', 'false');
+                    const label = document.createElement('strong');
+                    label.textContent = option.label;
+                    button.appendChild(label);
+                    if (option.description) {
+                        const why = document.createElement('span');
+                        why.textContent = option.description;
+                        button.appendChild(why);
+                    }
+                    button.addEventListener('click', () => {
+                        const on = !picked.has(option.label);
+                        if (!q.multiSelect) { picked.clear(); other.value = ''; }
+                        if (on) picked.add(option.label); else picked.delete(option.label);
+                        if (oneTap && on) { submit(); return; }
+                        buttons.forEach((b, i) => b.setAttribute('aria-pressed', String(picked.has(q.options[i].label))));
+                        update();
+                    });
+                    options.appendChild(button);
+                    return button;
+                });
+                other.addEventListener('input', () => {
+                    if (!q.multiSelect && other.value.trim()) {
+                        picked.clear();
+                        buttons.forEach((b) => b.setAttribute('aria-pressed', 'false'));
+                    }
+                    update();
+                });
+                other.addEventListener('keydown', (ev) => {
+                    if (ev.key === 'Enter' && !ev.isComposing && !send.disabled) { ev.preventDefault(); submit(); }
+                });
+                block.append(text, options, other);
+                card.appendChild(block);
+                return () => {
+                    const own = other.value.trim();
+                    return { selected: [...picked, ...(own ? [own] : [])], custom: !!own };
+                };
+            });
+
+            const row = document.createElement('div');
+            row.className = 'approval-btns';
+            const send = document.createElement('button');
+            send.type = 'button';
+            send.className = 'btn btn-primary';
+            send.textContent = 'Answer';
+            const skip = document.createElement('button');
+            skip.type = 'button';
+            skip.className = 'btn';
+            skip.textContent = 'You decide';
+            row.append(send, skip);
+            card.appendChild(row);
+
+            const update = () => { send.disabled = parts.some((read) => !read().selected.length); };
+            const submit = () => close({ answers: parts.map((read) => read()) });
+            send.addEventListener('click', submit);
+            skip.addEventListener('click', () => close({ skipped: true }));
+            if (signal) signal.addEventListener('abort', () => close({ skipped: true }), { once: true });
+            update();
+            dom.approvals.appendChild(card);
+            scrollDown(true);
         });
     }
 
@@ -330,7 +468,11 @@
         beep('send');
 
         try {
-            await TricorderLLM.sendStream(message, null, onChunk, onStatus);
+            const reply = await TricorderLLM.sendStream(message, null, onChunk, onStatus);
+            // The returned text is the final one: what the engine tidied up after
+            // the last chunk is in it.
+            if (live && reply) { live.text = reply; live.settle(); renderInto(live.md, reply); }
+            noteUnbackedClaims();
         } catch (err) {
             endLive();
             addMessage('error', err && err.message ? err.message : String(err));
@@ -346,20 +488,35 @@
         if (!live) beginLive();
         live.text = fullText || (live.text + (delta || ''));
         if (live.text) live.settle();
-        live.md.innerHTML = TricorderMarkdown.render(live.text);
+        renderInto(live.md, live.text);
         scrollDown();
+    }
+
+    // The engine gives the model one round to correct "I have sent the mail"
+    // when nothing was sent. If the claim is still there, the reader is told.
+    function noteUnbackedClaims() {
+        if (!live || live.stopped) return;
+        const claims = TricorderLLM.findUnbackedActionClaims(live.text, live.toolEvents);
+        if (claims.length) addNote(`Not confirmed: ${claims.map((c) => c.label).join('; ')}. No tool call in this turn did that.`);
     }
 
     function onStatus(status) {
         if (!status) return;
         if (!live && status.phase !== 'done') beginLive();
+        if (!live) return;
 
         switch (status.phase) {
             case 'connecting':
-                live.phase.textContent = '· connecting';
+                live.phase.textContent = status.message ? `· ${status.message}` : '· connecting';
                 break;
             case 'compressing':
                 live.phase.textContent = '· compressing context';
+                break;
+            case 'model_switched':
+                // The configured model is gone from the backend; the engine took
+                // the one that is loaded instead of failing.
+                toast(`${status.from || 'The configured model'} is not loaded. Using ${status.to}.`, 5000);
+                refreshStatus();
                 break;
             case 'thinking':
                 live.phase.textContent = '· thinking';
@@ -386,7 +543,7 @@
                 // close enough to watch a generation speed up or stall.
                 renderStats({
                     tokens: status.tokens,
-                    tokensPerSecond: status.tokPerSec
+                    tokPerSec: status.tokPerSec
                         || (status.tokens && live.startedAt
                             ? status.tokens / Math.max(0.5, (Date.now() - live.startedAt) / 1000)
                             : 0),
@@ -406,14 +563,23 @@
             case 'done':
                 live.phase.textContent = '';
                 renderStats(status.stats);
+                if (status.stats?.truncated) {
+                    const cap = status.stats.maxTokens > 0 ? ` of ${status.stats.maxTokens.toLocaleString()} tokens` : '';
+                    addNote(`Cut off: the reply reached its limit${cap}. Thinking and answer share that limit. `
+                        + 'Say "continue", lower the effort, or start a new chat to make room.');
+                }
+                if (status.stats?.brokenFiles?.length) {
+                    addNote(`Does not parse: ${status.stats.brokenFiles.join(', ')}. The syntax check still finds an error there.`);
+                }
                 beep('done');
                 break;
             case 'aborted':
+                live.stopped = true;
                 live.phase.textContent = '· stopped';
+                if (status.stats) renderStats(status.stats);
                 break;
             case 'error':
-                live.phase.textContent = '';
-                addMessage('error', status.message || 'The turn failed.');
+                live.phase.textContent = ''; // the message itself comes with the exception, see send()
                 break;
         }
     }
@@ -424,15 +590,21 @@
     function renderStats(stats, isLive = false) {
         if (!stats) { dom.turnStat.textContent = ''; dom.turnStat.classList.remove('is-live'); return; }
         const bits = [];
-        const tps = Number(stats.tokensPerSecond) || 0;
+        const tps = Number(stats.tokPerSec) || 0;
         if (isLive) {
             if (tps) bits.push(`${tps.toFixed(1)} tok/s`);
             if (stats.tokens) bits.push(`${stats.tokens} tok`);
         } else {
             if (stats.tokens) bits.push(`${stats.tokens} tok`);
             if (tps) bits.push(`${tps.toFixed(1)} tok/s`);
-            if (stats.durationMs) bits.push(`${(stats.durationMs / 1000).toFixed(1)}s`);
+            if (stats.totalMs) bits.push(`${(stats.totalMs / 1000).toFixed(1)}s`);
         }
+        // Where the wait before the first word went. Little reuse on a long chat
+        // means the start of the prompt changed, not that the model is slow.
+        dom.turnStat.title = !isLive && stats.ttftMs > 0
+            ? `First token after ${(stats.ttftMs / 1000).toFixed(1)}s` + (stats.ttftPromptMs > 0
+                ? `, ${(stats.ttftPromptMs / 1000).toFixed(1)}s of it reading the prompt (${stats.ttftPromptTokens.toLocaleString()} new tokens, ${stats.ttftCachedTokens.toLocaleString()} from cache)` : '')
+            : '';
         dom.turnStat.textContent = bits.join(' · ');
         dom.turnStat.classList.toggle('is-live', isLive && bits.length > 0);
     }
@@ -546,6 +718,9 @@
         $('set-context').value = s.contextWindow || '';
         $('set-tools').checked = !!s.internetAccess;
         $('set-confirm').checked = !!s.confirmCodeChanges;
+        $('set-confirm-destructive').checked = s.confirmDestructive !== false;
+        $('set-autodebug').checked = s.autoDebug !== false;
+        $('set-xmltools').checked = s.xmlToolCalls === true;
         $('set-compress').checked = !!s.autoCompress;
         // Defaults ON, so an absent value is not "off" — an older saved
         // settings blob predates this key entirely.
@@ -614,6 +789,9 @@
         $('set-context').addEventListener('change', (e) => save({ contextWindow: parseInt(e.target.value, 10) || 0 }));
         $('set-tools').addEventListener('change', (e) => save({ internetAccess: e.target.checked }));
         $('set-confirm').addEventListener('change', (e) => save({ confirmCodeChanges: e.target.checked }));
+        $('set-confirm-destructive').addEventListener('change', (e) => save({ confirmDestructive: e.target.checked }));
+        $('set-autodebug').addEventListener('change', (e) => save({ autoDebug: e.target.checked }));
+        $('set-xmltools').addEventListener('change', (e) => save({ xmlToolCalls: e.target.checked }));
         $('set-compress').addEventListener('change', (e) => save({ autoCompress: e.target.checked }));
         $('set-preserve-thinking').addEventListener('change', (e) => save({ preserveThinking: e.target.checked }));
         $('set-sfx').addEventListener('change', (e) => save({ sfx: e.target.checked }));
@@ -692,7 +870,11 @@
         }
     }
 
-    function newChat() {
+    async function newChat() {
+        // A stopped turn still writes its last line. Let it do that into the old
+        // conversation, not into the new one.
+        if (TricorderLLM.isProcessing) TricorderLLM.stopGeneration();
+        for (let i = 0; i < 60 && TricorderLLM.isProcessing; i++) await new Promise((r) => setTimeout(r, 50));
         TricorderLLM.saveCurrentChat();
         TricorderLLM.clearHistory();
         TricorderLLM.resetApprovalSession();
@@ -885,13 +1067,12 @@
                 return;
             }
 
-            // Open the rendered page full-size in its own tab. It goes through
-            // a blob URL, which keeps it on an opaque origin — the same
-            // isolation the sandboxed frame gives it inline.
+            // Open the rendered page full-size in its own tab, in the same
+            // sandboxed frame it has inline (see canvas-shim.js for why).
             if (ev.target.matches('[data-canvas-open]')) {
                 const code = block.querySelector('code');
                 if (!code) return;
-                const blob = new Blob([code.textContent], { type: 'text/html' });
+                const blob = new Blob([TricorderCanvasShim.standalone(code.textContent)], { type: 'text/html' });
                 const url = URL.createObjectURL(blob);
                 window.open(url, '_blank', 'noopener');
                 setTimeout(() => URL.revokeObjectURL(url), 60000);
@@ -906,6 +1087,7 @@
         bindMemory();
 
         TricorderLLM.setToolApprovalHandler(askApproval);
+        TricorderLLM.setAskQuestionsHandler(askQuestions);
         loadSettingsUi();
         refreshPills();
         refreshContext();

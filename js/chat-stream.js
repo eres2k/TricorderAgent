@@ -27,7 +27,6 @@ const TricorderDurableStream = (() => {
     const ACTIVE_KEY = 'tricorder.activeGenerations';
     const FLAG_KEY = 'tricorder.durableStreaming';
     const enc = new TextEncoder();
-    const dec = new TextDecoder();
 
     function uuid() {
         try { return crypto.randomUUID(); }
@@ -72,6 +71,7 @@ const TricorderDurableStream = (() => {
             this._raw = null;             // underlying body reader
             this._ctl = new AbortController();
             this._sseBuf = '';
+            this._decoder = new TextDecoder();
             this._outQueue = [];
             this._done = false;
             this._error = null;
@@ -97,6 +97,7 @@ const TricorderDurableStream = (() => {
             if (!res.ok || !res.body) throw new Error(`durable stream HTTP ${res.status}`);
             this._raw = res.body.getReader();
             this._sseBuf = '';
+            this._decoder = new TextDecoder();
         }
 
         async _reconnect() {
@@ -131,6 +132,11 @@ const TricorderDurableStream = (() => {
                 let payload = {}; try { payload = JSON.parse(data); } catch { /* */ }
                 this.status = payload.status || 'completed';
                 this.finishReason = payload.finishReason || null;
+                if (this.status !== 'completed') {
+                    this._error = Object.assign(new Error(payload.reason || `Generation ${this.status}`), {
+                        code: 'GENERATION_TERMINAL_ERROR', generationStatus: this.status,
+                    });
+                }
                 // Rare: generation already finished before we attached and we only
                 // got an `end` carrying the full text. Synthesize one delta so the
                 // downstream parser renders it instead of showing nothing.
@@ -139,6 +145,7 @@ const TricorderDurableStream = (() => {
                     this._emittedAny = true;
                 }
                 this._done = true;
+                try { this._raw?.cancel().catch(() => {}); } catch { /* socket already closed */ }
                 if (this.chatId && registry.getActive(this.chatId) === this.generationId) registry.clear(this.chatId);
             } else if (event === 'snapshot') {
                 // An in-flight reader should never fall behind the server's ring
@@ -150,7 +157,7 @@ const TricorderDurableStream = (() => {
         }
 
         _feed(bytes) {
-            this._sseBuf += dec.decode(bytes, { stream: true });
+            this._sseBuf += this._decoder.decode(bytes, { stream: true });
             let idx;
             while ((idx = this._sseBuf.indexOf('\n\n')) !== -1) {
                 const raw = this._sseBuf.slice(0, idx);
@@ -268,7 +275,7 @@ const TricorderDurableStream = (() => {
                 while (true) {
                     const { value, done } = await reader.read();
                     if (done) break;
-                    const line = dec.decode(value).trim();
+                    const line = new TextDecoder().decode(value).trim();
                     if (!line.startsWith('data:')) continue;
                     const payload = line.slice(5).trim();
                     if (!payload || payload === '[DONE]') continue;

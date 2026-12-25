@@ -1,6 +1,6 @@
 # Extended Tools
 
-Eight native agent tools, one self-contained module per file. Each module
+Nine native agent tools, one self-contained module per file. Each module
 exports `{ name, schema, execute }` plus an optional `timeoutMs`:
 
 - **`schema`** — an OpenAI-compatible function-calling definition. The browser
@@ -56,7 +56,7 @@ Local Git over a sandboxed repo (git binary only, no shell).
 Actions: `status, diff, add, commit, push, pull, branch_create, branch_switch, branch_list, log, stash, merge, rebase_abort`.
 
 ```json
-{ "repo_path": "~/tricorder-workspace/code/myrepo", "action": "commit", "message": "Fix bug" }
+{ "repo_path": "~/tricorder-agent-workspace/code/myrepo", "action": "commit", "message": "Fix bug" }
 { "repo_path": "~/proj", "action": "branch_create", "branch": "feature/x" }
 { "repo_path": "~/proj", "action": "push", "remote": "origin" }
 ```
@@ -123,7 +123,7 @@ ready-to-share `public_url`. Only ports a live `dev_server` owns are proxied.
 _Pure Node — no dependency._
 
 ```json
-{ "action": "start", "root": "~/tricorder-workspace/code" }
+{ "action": "start", "root": "~/tricorder-agent-workspace/code" }
 { "action": "status" }
 { "action": "stop", "port": 8100 }
 ```
@@ -158,6 +158,16 @@ Attachments resolve through the same sandbox as every other path, 10 MB total.
 { "action": "check_config" }
 { "action": "send", "to": ["me@example.com"], "subject": "Nightly report", "body": "Two things happened." }
 { "action": "send", "to": ["me@example.com"], "subject": "Chart", "html": "<p>See attached</p>", "attachments": ["~/tricorder-agent-workspace/data/report.csv"] }
+```
+
+### 9. `syntax_check`
+Parses files without running them: `.js/.mjs/.cjs` with `node --check`, `.py`
+with `ast.parse`, `.json`, `.sh` with `bash -n`, and the inline scripts of
+`.html`. Reports file, line and message; unknown types are skipped, not failed.
+The agent loop runs it by itself on every file the agent wrote or edited.
+
+```json
+{ "paths": ["~/tricorder-agent-workspace/code/app.js", "~/tricorder-agent-workspace/code/index.html"] }
 ```
 
 ## Dependencies

@@ -225,6 +225,28 @@
         {
             "type": "function",
             "function": {
+                "name": "syntax_check",
+                "description": "Parse-check source files without running them: JavaScript (node --check), Python (ast.parse), JSON, shell (bash -n) and the inline <script> blocks of HTML files. Returns per-file ok/error with the line number. Fast. It runs by itself on files you write with write_file and file_edit; call it for files that came about another way (a command, an archive). Not a linter: use code_linter for style and semantic issues.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "paths": {
+                            "type": "array",
+                            "items": {
+                                "type": "string"
+                            },
+                            "description": "Files to check (max 20). Unknown types are skipped, not failed."
+                        }
+                    },
+                    "required": [
+                        "paths"
+                    ]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "archive_tool",
                 "description": "Work with archives (zip, tar, tar.gz/tgz). Actions: create_zip(input_paths or input_dir, output_path — format follows the output extension: .zip or .tar.gz), extract(input_path, output_dir?), list(input_path). All paths must be inside the allowed directories.",
                 "parameters": {

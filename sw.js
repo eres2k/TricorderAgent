@@ -1,7 +1,7 @@
 // Tricorder Service Worker — Network-First strategy
 // Always fetches latest from network, falls back to cache when offline.
 // Bump CACHE_VERSION on each deploy to bust stale caches.
-const CACHE_VERSION = '1786813305849';
+const CACHE_VERSION = '2026-12-25-b94dae2';
 const CACHE_NAME = `tricorder-agent-${CACHE_VERSION}`;
 
 const PRECACHE_URLS = [
@@ -11,6 +11,7 @@ const PRECACHE_URLS = [
   '/css/app.css',
   '/js/llm-tools/registry.js',
   '/js/llm-tools/tool-index.js',
+  '/js/llm-tools/tool-call-parse.js',
   '/js/llm-tools/web-tools.js',
   '/js/llm-tools/file-tools.js',
   '/js/llm-tools/system-tools.js',
@@ -24,6 +25,7 @@ const PRECACHE_URLS = [
   '/js/chat-stream.js',
   '/js/llm.js',
   '/js/audio.js',
+  '/js/canvas-shim.js',
   '/js/markdown.js',
   '/js/setup.js',
   '/js/app.js',

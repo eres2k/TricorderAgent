@@ -280,13 +280,17 @@ test('an ask that already fits is passed through untouched', () => {
     assert.strictEqual(clampMaxTokens(4096, [{ role: 'user', content: 'hi' }]), 4096);
 });
 
-test('an unknown context window leaves the tier budget alone', () => {
-    // No manual override and no window reported by the backend: guessing a
-    // ceiling here would be worse than deferring to whatever the server does.
+test('an unknown context window caps the ask instead of passing it through', () => {
+    // The old contract deferred to the backend's own ceiling — falsified by
+    // SGLang, which spends max_tokens from the window up front and answers an
+    // over-committed request with a hard 400 ("Hi" + a 32768 ask = 37748 >
+    // 32768). Until the window is known the tier asks modestly; a reply
+    // truncated at the cap is visible and recoverable where a 400 kills the
+    // turn.
     const LLM = loadTricorderLLM(null);
     const { clampMaxTokens } = LLM._tiering;
     LLM.saveSettings({ contextWindow: 0 });
-    assert.strictEqual(clampMaxTokens(131072, [{ role: 'user', content: 'hi' }]), 131072);
+    assert.strictEqual(clampMaxTokens(131072, [{ role: 'user', content: 'hi' }]), 8192);
 });
 
 test('an already-overflowing context still asks for a usable reply, not zero', () => {

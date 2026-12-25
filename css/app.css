@@ -619,6 +619,40 @@ a:hover { text-decoration: underline; text-underline-offset: 2px; }
     max-height: 220px; overflow: auto; white-space: pre-wrap;
 }
 .approval-btns { display: flex; gap: 8px; flex-wrap: wrap; }
+.approval.destructive { border-color: var(--red); box-shadow: 0 0 0 1px color-mix(in srgb, var(--red) 25%, transparent), 0 8px 30px rgba(0, 0, 0, .5); }
+.approval.destructive h4 { color: var(--red); }
+
+/* A question from the agent. Same place, calmer colour: it asks, it does not warn. */
+.approval.ask { border-color: color-mix(in srgb, var(--blue) 55%, transparent); box-shadow: 0 8px 30px rgba(0, 0, 0, .5); max-height: 60vh; overflow: auto; }
+.approval.ask h4 { color: var(--blue); }
+.ask-q { margin-bottom: 14px; }
+.ask-q p { margin-bottom: 8px; line-height: 1.45; }
+.ask-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; margin-bottom: 8px; }
+.ask-option {
+    display: flex; flex-direction: column; gap: 3px;
+    min-height: 44px; padding: 9px 12px; text-align: left;
+    background: var(--bg-raised); color: var(--text);
+    border: 1px solid var(--line); border-radius: var(--radius-sm);
+    font: inherit; font-size: 13.5px; cursor: pointer;
+    transition: border-color var(--fast), background var(--fast);
+}
+.ask-option span { color: var(--text-dim); font-size: 12.5px; line-height: 1.35; }
+.ask-option:hover { border-color: var(--blue); }
+.ask-option:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.ask-option[aria-pressed="true"] { border-color: var(--blue); background: color-mix(in srgb, var(--blue) 16%, var(--bg-raised)); }
+.ask-q input {
+    width: 100%; padding: 9px 12px;
+    background: var(--bg-sunk); color: var(--text);
+    border: 1px solid var(--line-soft); border-radius: var(--radius-sm); font: inherit; font-size: 13.5px;
+}
+
+/* About the reply, not part of it: cut off, or a claim nothing backs. */
+.turn-note {
+    margin-top: 12px; padding: 9px 12px;
+    border-left: 2px solid var(--amber); border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--amber) 7%, var(--bg-raised));
+    color: var(--text-mid); font-size: 13px; line-height: 1.45;
+}
 
 /* ── COMPOSER ─────────────────────────────────────────────────────────── */
 .composer {

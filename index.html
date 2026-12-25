@@ -72,7 +72,7 @@
         </div>
     </main>
 
-    <div id="approvals" class="approvals"><!-- approval cards --></div>
+    <div id="approvals" class="approvals"><!-- approval and question cards --></div>
 
     <footer class="composer">
         <div class="composer-meta">
@@ -144,6 +144,9 @@
             <span class="label">Behaviour</span>
             <label class="check"><input id="set-tools" type="checkbox"><span>Tool layer — let the agent act, not just talk</span></label>
             <label class="check"><input id="set-confirm" type="checkbox"><span>Ask before file writes and shell commands</span></label>
+            <label class="check"><input id="set-confirm-destructive" type="checkbox"><span>Always ask before deleting, killing or formatting something</span></label>
+            <label class="check"><input id="set-autodebug" type="checkbox"><span>Check the syntax of files the agent writes, and have it fix what does not parse</span></label>
+            <label class="check"><input id="set-xmltools" type="checkbox"><span>Send tool calls as text — faster file writing with llama.cpp</span></label>
             <label class="check"><input id="set-compress" type="checkbox"><span>Auto-compress the conversation near the context limit</span></label>
             <label class="check"><input id="set-preserve-thinking" type="checkbox"><span>Carry reasoning across tool rounds (Qwen3.8)</span></label>
             <label class="check"><input id="set-sfx" type="checkbox"><span>Sound effects</span></label>
@@ -188,6 +191,7 @@
 <!-- Tool schemas: registry first, then one file per category. -->
 <script src="js/llm-tools/registry.js"></script>
 <script src="js/llm-tools/tool-index.js"></script>
+<script src="js/llm-tools/tool-call-parse.js"></script>
 <script src="js/llm-tools/web-tools.js"></script>
 <script src="js/llm-tools/file-tools.js"></script>
 <script src="js/llm-tools/system-tools.js"></script>
@@ -205,6 +209,7 @@
 
 <!-- UI -->
 <script src="js/audio.js"></script>
+<script src="js/canvas-shim.js"></script>
 <script src="js/markdown.js"></script>
 <script src="js/setup.js"></script>
 <script src="js/app.js"></script>

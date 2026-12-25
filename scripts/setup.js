@@ -50,6 +50,7 @@ const { execFileSync } = require('child_process');
 const ROOT = path.join(__dirname, '..');
 const backends = require(path.join(ROOT, 'server', 'backends.js'));
 const profiles = require(path.join(ROOT, 'server', 'model-profiles.js'));
+const { bindHost } = require(path.join(ROOT, 'server', 'net-guard.js'));
 
 const GIB = 1024 ** 3;
 
@@ -503,7 +504,7 @@ async function ask(question, fallback, { yes, input = process.stdin, output = pr
 // Is something already listening here? Binding is the only answer that is
 // actually true — a connect probe cannot tell "nothing there" from "something
 // there that refuses us".
-function portInUse(port, host = '0.0.0.0') {
+function portInUse(port, host) {
     return new Promise((resolve) => {
         if (!Number.isInteger(port) || port <= 0 || port >= 65536) { resolve(false); return; }
         const probe = net.createServer();
@@ -765,7 +766,8 @@ async function run(argv) {
     const portNow = envNow.get('PORT') || '';
     const defaultPort = portNow || '3000';
     if (!opts.check) {
-        const taken = await portInUse(parseInt(defaultPort, 10));
+        const host = bindHost({ BIND_HOST: envNow.get('BIND_HOST'), SITE_PW: envNow.get('SITE_PW') });
+        const taken = await portInUse(parseInt(defaultPort, 10), host);
         if (taken) {
             report.warn('config', `Port ${defaultPort} is already in use on this machine.`);
             const picked = await ask('Which port should the server use?', String(parseInt(defaultPort, 10) + 1), opts);

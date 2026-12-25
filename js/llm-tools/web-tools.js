@@ -6,12 +6,13 @@ TricorderNativeTools.register([
         type: 'function',
         function: {
             name: 'web_search',
-            description: 'Search the web (DuckDuckGo). Returns {title, url, snippet} results; include_images adds embeddable image URLs (use as ![title](image)). Use for any live information — news, prices, releases.',
+            description: 'Search the web (DuckDuckGo, or SearXNG or Brave when configured). Returns results with title, url and snippet. Use web_fetch with a query for more detail. Images are optional. Use for live information — news, prices, releases — and before stating any fact about people, events, sport or history.',
             parameters: {
                 type: 'object',
                 properties: {
                     query: { type: 'string', description: 'The search query' },
-                    include_images: { type: 'boolean', description: 'Also search images (slower, default false)' }
+                    include_images: { type: 'boolean', description: 'Also search images (slower, default false)' },
+                    fresh: { type: 'boolean', description: 'Bypass the 10-minute search cache (default false)' }
                 },
                 required: ['query']
             }
@@ -21,11 +22,16 @@ TricorderNativeTools.register([
         type: 'function',
         function: {
             name: 'web_fetch',
-            description: 'Fetch and read the text content of a web page. Returns the page title and extracted text. Use to read articles, documentation, or any web content.',
+            description: 'Read a web page (http/https only; use read_file for local files). Returns title and up to 6000 characters of text. Supply query to find a relevant passage, or start_char from next_start_char to continue reading. Reuses downloaded pages. If little text is available, try browser_navigate for JavaScript pages.',
             parameters: {
                 type: 'object',
                 properties: {
-                    url: { type: 'string', description: 'The URL to fetch' }
+                    url: { type: 'string', description: 'The URL to fetch' },
+                    query: { type: 'string', description: 'Optional topic or keywords to locate in the page' },
+                    start_char: { type: 'integer', minimum: 0, description: 'Read from this character offset; overrides query positioning' },
+                    max_chars: { type: 'integer', minimum: 500, maximum: 6000, description: 'Maximum text characters (default 6000)' },
+                    max_bytes: { type: 'integer', minimum: 10000, maximum: 1000000, description: 'Download limit (default 300000). Raise if download_truncated is true; keep the same value when continuing.' },
+                    fresh: { type: 'boolean', description: 'Download again instead of using the 10-minute page cache' }
                 },
                 required: ['url']
             }
@@ -45,7 +51,8 @@ TricorderNativeTools.register([
                         items: { type: 'string', enum: ['meta', 'headings', 'tables', 'links', 'images', 'jsonld', 'text'] },
                         description: 'Which sections to extract. Omit to get everything.'
                     },
-                    max_bytes: { type: 'number', description: 'Max bytes to download (default 300000, max 1000000)' }
+                    max_bytes: { type: 'number', description: 'Max decoded bytes to download (default 300000, max 1000000)' },
+                    fresh: { type: 'boolean', description: 'Bypass the shared 10-minute page cache (default false)' }
                 },
                 required: ['url']
             }

@@ -12,7 +12,7 @@ TricorderNativeTools.register([
                 properties: {
                     command: { type: 'string', description: 'The shell command to execute' },
                     timeout: { type: 'number', description: 'ms, default 15000, max 300000 — raise for installs/builds' },
-                    cwd: { type: 'string', description: 'Working directory (default ~/tricorder-workspace)' }
+                    cwd: { type: 'string', description: 'Working directory (default ~/tricorder-agent-workspace)' }
                 },
                 required: ['command']
             }

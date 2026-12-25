@@ -25,17 +25,17 @@ test('ordinary code fences are not extracted (live canvas stays in chat)', () =>
 
 test('complete file block is extracted with exact content and a marker', () => {
     const body = '<!DOCTYPE html>\n<html>\n  <body>x</body>\n</html>';
-    const text = `Intro line\n\`\`\`html file=~/tricorder-workspace/code/app.html\n${body}\n\`\`\`\nOutro line`;
+    const text = `Intro line\n\`\`\`html file=~/tricorder-agent-workspace/code/app.html\n${body}\n\`\`\`\nOutro line`;
     const r = fences.parse(text);
     assert.strictEqual(r.files.length, 1);
     const f = r.files[0];
-    assert.strictEqual(f.path, '~/tricorder-workspace/code/app.html');
+    assert.strictEqual(f.path, '~/tricorder-agent-workspace/code/app.html');
     assert.strictEqual(f.lang, 'html');
     assert.strictEqual(f.content, body);
     assert.strictEqual(f.complete, true);
     assert.match(r.visible, /Intro line/);
     assert.match(r.visible, /Outro line/);
-    assert.match(r.visible, /📄 `~\/tricorder-workspace\/code\/app\.html`/);
+    assert.match(r.visible, /📄 `~\/tricorder-agent-workspace\/code\/app\.html`/);
     assert.ok(!r.visible.includes('<!DOCTYPE html>'), 'content stripped from visible text');
 });
 

@@ -27,6 +27,7 @@ const MODULES = [
     require('./process_manager'),
     require('./sqlite_manager'),
     require('./code_linter'),
+    require('./syntax_check'),
     require('./archive_tool'),
     require('./dev_server'),
     require('./rss_reader'),
@@ -56,6 +57,7 @@ const MUTATING_ACTIONS = {
     // execute_query gets special-cased below: a plain SELECT is read-only.
     sqlite_manager: ['create_db', 'execute_query', 'insert', 'update', 'delete', 'create_table', 'import_csv', 'backup'],
     code_linter: ['format'],
+    syntax_check: false,
     archive_tool: ['create_zip', 'extract'],
     dev_server: ['start', 'stop'],
     rss_reader: ['add_feed', 'remove_feed', 'get_new_since'],

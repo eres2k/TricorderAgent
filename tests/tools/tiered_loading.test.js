@@ -55,8 +55,8 @@ test('llm.js loads under the sandbox and exposes the tiering hooks', () => {
 });
 
 test('core set is small and contains the discovery tool', () => {
-    assert.ok(T.CORE_TOOL_NAMES.length >= 5 && T.CORE_TOOL_NAMES.length <= 7,
-        `core set should be 5-7 tools, got ${T.CORE_TOOL_NAMES.length}: ${T.CORE_TOOL_NAMES.join(', ')}`);
+    assert.ok(T.CORE_TOOL_NAMES.length >= 5 && T.CORE_TOOL_NAMES.length <= 8,
+        `core set should be 5-8 tools, got ${T.CORE_TOOL_NAMES.length}: ${T.CORE_TOOL_NAMES.join(', ')}`);
     assert.ok(T.CORE_TOOL_NAMES.includes('tool_search'), 'tool_search must be core');
 });
 
@@ -75,10 +75,15 @@ test('request body carries only active schemas when tools are enabled', () => {
     assert.deepStrictEqual(names, [...T.CORE_TOOL_NAMES].sort());
 });
 
-test('a non-core tool becomes callable after tool_search returns it', () => {
+test('a non-core tool loaded mid-turn: frozen body.tools + late-schema message, promoted next turn', () => {
+    T.newPromptTurn();
     T.beginTurnActiveTools();
-    assert.ok(!T.getActiveTools().some(t => t.function.name === 'code_linter'),
-        'precondition: code_linter absent from the core set');
+    // First request of the turn freezes the advertised set — the chat
+    // template renders body.tools into the prompt PREFIX, so any mid-turn
+    // change would void the KV cache for the whole context.
+    const before = T.buildRequestBody(false, []);
+    assert.ok(!(before.tools || []).some(t => t.function.name === 'code_linter'),
+        'precondition: code_linter absent from the turn snapshot');
 
     // The model calls tool_search with an INTENT word (not the tool name).
     const result = T.handleToolSearchLocal({
@@ -89,10 +94,28 @@ test('a non-core tool becomes callable after tool_search returns it', () => {
     assert.strictEqual(result.tool_call_id, 'call_1');
     assert.match(result.content, /code_linter/, 'search result lists the matched tool');
 
-    // …and the NEXT request in the same turn must advertise its full schema.
+    // The NEXT request keeps body.tools byte-identical (prefix stability) —
+    // the schema rides the trailing late-tools message instead, callable via
+    // the XML fallback the ENVIRONMENT block teaches.
     const body = T.buildRequestBody(false, []);
-    const def = (body.tools || []).find(t => t.function.name === 'code_linter');
-    assert.ok(def, 'code_linter schema injected into body.tools after tool_search');
+    assert.ok(!(body.tools || []).some(t => t.function.name === 'code_linter'),
+        'body.tools stays frozen at the turn-start snapshot');
+    const late = (body.messages || []).find(m => typeof m.content === 'string'
+        && m.content.includes('Additional tools loaded this turn'));
+    assert.ok(late, 'late-tools trailing message present');
+    assert.match(late.content, /code_linter/, 'late message carries the full schema');
+
+    // A tool the model actually USED is promoted into the structured list at
+    // the next turn boundary via the sticky carry. (A different tool than the
+    // one above on purpose: carry is session-sticky and the decay test below
+    // asserts that a merely-LOADED code_linter drops out again.)
+    T.activateTools(['rss_reader']);
+    T.noteToolsUsed(['rss_reader']);
+    T.newPromptTurn();
+    T.beginTurnActiveTools();
+    const next = T.buildRequestBody(false, []);
+    const def = (next.tools || []).find(t => t.function.name === 'rss_reader');
+    assert.ok(def, 'promoted into the next turn snapshot');
     assert.strictEqual(def.type, 'function');
     assert.ok(def.function.parameters?.properties, 'schema is complete (parameters present)');
     assert.ok(Array.isArray(def.function.parameters.required), 'required metadata intact');
@@ -107,17 +130,20 @@ test('tools merely loaded (not called) decay at the next turn', () => {
         'loaded-but-unused tool must drop back out of the prompt');
 });
 
-test('tools the model actually CALLED carry over, then expire after the decay window', () => {
+test('tools the model actually CALLED stay advertised for the session (sticky carry)', () => {
     T.beginTurnActiveTools();
     T.activateTools(['code_linter']);
     T.noteToolsUsed(['code_linter']); // an actual invocation this turn
 
-    T.beginTurnActiveTools(); // turn +1 → still advertised
-    assert.ok(T.getActiveTools().some(t => t.function.name === 'code_linter'), 'carried into next turn');
-    T.beginTurnActiveTools(); // turn +2 → still within decay window
-    assert.ok(T.getActiveTools().some(t => t.function.name === 'code_linter'), 'still carried');
-    T.beginTurnActiveTools(); // turn +3 → past TOOL_CARRY_DECAY_TURNS
-    assert.ok(!T.getActiveTools().some(t => t.function.name === 'code_linter'), 'expired after decay window');
+    // Sticky: evicting a carried schema changes the front-of-prompt tools
+    // block and voids the whole KV prefix — far more expensive than the
+    // ~200-900 prompt tokens holding it costs — so idle turns alone never
+    // drop a used tool. Only the char budget does (oldest-used first).
+    for (let turn = 0; turn < 6; turn++) {
+        T.beginTurnActiveTools();
+        assert.ok(T.getActiveTools().some(t => t.function.name === 'code_linter'),
+            `still carried after ${turn + 1} idle turns`);
+    }
 });
 
 test('no-query tool_search returns the grouped catalogue without activating anything', () => {
@@ -132,4 +158,54 @@ test('unknown-intent query tells the model how to recover', () => {
     const result = T.handleToolSearchLocal({ id: 'c3', function: { name: 'tool_search', arguments: '{"query":"zzqqxx"}' } });
     assert.match(result.content, /No tools matched/);
     assert.match(result.content, /no query/i, 'points at the catalogue fallback');
+});
+
+// Late-tool promotion: the frozen snapshot plus XML fallback is the cheap
+// path, but a model that ignores the loaded tools for a whole round (the
+// observed failure: run_command "echo ok" ×12 while create_task sat in the
+// late-tools message) gets the snapshot rebuilt so the tools become
+// ordinary structured functions on the next request. Uses sqlite_manager — the
+// tools of the tests above are session-sticky by now.
+test('late tools ignored by the following round are promoted into body.tools mid-turn', () => {
+    LLM.saveSettings({ internetAccess: true });
+    T.newPromptTurn();
+    T.beginTurnActiveTools();
+    T.buildRequestBody(false, []); // freeze the turn-start snapshot
+    T.handleToolSearchLocal({ id: 'p1', function: { name: 'tool_search', arguments: '{"query":"sqlite database"}' } });
+
+    // The round carrying the tool_search itself is grace — the model has
+    // not seen the search result yet.
+    assert.deepStrictEqual(
+        T.promoteLateToolsIfUnused([{ function: { name: 'tool_search' } }]), []);
+    let body = T.buildRequestBody(false, []);
+    assert.ok(!(body.tools || []).some(t => t.function.name === 'sqlite_manager'),
+        'snapshot still frozen after the grace round');
+
+    // The next round ignores the loaded tools (the echo loop) → promote.
+    const promoted = T.promoteLateToolsIfUnused([{ function: { name: 'run_command' } }]);
+    assert.ok(promoted.includes('sqlite_manager'), `promoted: ${promoted.join(', ')}`);
+    body = T.buildRequestBody(false, []);
+    assert.ok((body.tools || []).some(t => t.function.name === 'sqlite_manager'),
+        'late tool now in the structured function list');
+    assert.ok(!(body.messages || []).some(m => typeof m.content === 'string'
+        && m.content.includes('Additional tools loaded this turn')),
+        'late-tools trailing message gone once promoted');
+
+    // Fires at most once per turn — a later no-op round must not re-void
+    // the prefix cache.
+    assert.deepStrictEqual(
+        T.promoteLateToolsIfUnused([{ function: { name: 'run_command' } }]), []);
+});
+
+test('a round that USES the late tool leaves the snapshot frozen', () => {
+    T.newPromptTurn();
+    T.beginTurnActiveTools();
+    T.buildRequestBody(false, []);
+    T.handleToolSearchLocal({ id: 'p2', function: { name: 'tool_search', arguments: '{"query":"sqlite database"}' } });
+    assert.deepStrictEqual(
+        T.promoteLateToolsIfUnused([{ function: { name: 'sqlite_manager' } }]), [],
+        'an XML-fallback call to the late tool counts as usage');
+    const body = T.buildRequestBody(false, []);
+    assert.ok(!(body.tools || []).some(t => t.function.name === 'sqlite_manager'),
+        'body.tools stays frozen when the fallback works');
 });

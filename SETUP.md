@@ -242,9 +242,38 @@ never quietly mean "and may read the AWS keys that live under it".
 SITE_PW=something-long
 ```
 
-Empty means no login, which is fine on a machine only you use. Set it before
-you point a domain, a tunnel, or a shared network at this server — it gates the
-app, the model proxy, and the preview mount alike.
+Empty means no login, and then the server only answers this computer. Set it to
+reach the agent from your phone or another machine, and before you point a
+domain or a tunnel at it — it gates the app, the model proxy, and the preview
+mount alike. Five wrong passwords lock an address out for 15 minutes.
+
+### Who can reach it
+
+| You want | You set |
+|---|---|
+| Only this computer | nothing |
+| Your phone, your network | `SITE_PW` |
+| A domain or tunnel | `SITE_PW` and `PUBLIC_URL` |
+| A container | `BIND_HOST=0.0.0.0`, plus `SITE_PW` if the port is published beyond the host |
+| Another name for this machine | `ALLOWED_HOSTS=agent.lan` |
+| Another web app calling the API | `ALLOWED_ORIGINS=https://other.example.com` |
+
+A browser request that did not start on this app's own pages gets a 403 with
+`origin_refused`. Command-line clients are not affected.
+
+### What commands get to see
+
+Commands run without the variables that look like secrets (`…TOKEN`,
+`…PASSWORD`, `…API_KEY`, …), so `SITE_PW`, `SMTP_PASS` and also `GH_TOKEN` or
+`HF_TOKEN` are missing there. To hand one through on purpose:
+
+```bash
+TRICORDER_EXEC_ENV_KEEP=HF_TOKEN
+```
+
+The shell tool turns down programs it does not know, so that a model that types
+a sentence gets a clear answer. Add your own with
+`TRICORDER_ALLOWED_COMMANDS=my-tool,other-tool`.
 
 ### Turning capabilities off
 
@@ -266,6 +295,22 @@ than a mystery.
 | `browser_*` — headless browsing | Chrome or Chromium, and Node 21+ |
 | `code_linter` | Python 3, plus whatever linter you want it to call |
 | Semantic memory ranking | An embedding model loaded in your backend |
+
+### Web search
+
+DuckDuckGo works without any setup, but it answers bursts with a bot check.
+The agent spaces its searches and retries; if you search a lot, use one of
+these instead:
+
+```bash
+SEARXNG_URL=http://127.0.0.1:8888   # your own instance, with json in search.formats
+BRAVE_SEARCH_API_KEY=...            # Brave Search API
+WEB_SEARCH_SOURCES=wikipedia,news   # also ask Wikipedia and the news feeds, no key needed
+```
+
+SearXNG falls back to DuckDuckGo when it fails, and the result says so.
+
+### Embeddings
 
 For embeddings, load one alongside your chat model (LM Studio ships
 `nomic-embed`); without one, memory ranking falls back to BM25, which works
@@ -289,7 +334,8 @@ https://agent.example.com/preview/        ← index of everything running
 
 To set it up:
 
-1. **Set `SITE_PW`.** This is the gate on `/preview/*`. With it empty there is
+1. **Set `SITE_PW`.** It opens the server to other machines and is the gate on
+   `/preview/*`. With it empty there is
    no login to pass, so previews are answered **only** for requests originating
    on the host — anything relayed through a tunnel or proxy gets a 403.
 2. **Set `PUBLIC_URL`** so `dev_server` results carry a shareable link the

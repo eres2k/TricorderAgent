@@ -50,18 +50,27 @@ const TricorderLLM = (() => {
         'read_file', 'list_directory',    // orientation + reading; read_file auto-extracts PDF/DOCX/…
         'run_command',                    // universal escape hatch: shell + Python scripting
         'memory_store',                   // prompt mandates proactive storing on casual turns
+        'ask_user_question',              // a model that has to search for it has already decided to guess
     ].filter(n => _allToolNames.has(n));
     let _activeToolNames = null; // Set of advertised tool names for the current turn (null = uninitialised)
 
-    // Cross-turn carry-over: tools the model actually CALLED recently stay
-    // advertised in the following turns (a multi-turn GitHub session shouldn't
-    // pay a tool_search round every turn). Only real invocations count — a
-    // tool merely loaded via tool_search decays away with the turn. A carried
-    // tool that goes unused for TOOL_CARRY_DECAY_TURNS turns is dropped again
-    // so the prompt can't slowly re-bloat.
-    const TOOL_CARRY_DECAY_TURNS = 2;
+    // Cross-turn carry-over: tools the model actually CALLED stay advertised
+    // for the REST OF THE SESSION — a tool merely loaded via tool_search still
+    // decays away with the turn. Carry used to expire after 2 idle turns "so
+    // the prompt can't re-bloat", but the accounting was backwards: holding a
+    // carried schema costs ~200-900 prompt tokens, while EVICTING it changes
+    // the tools block at the very front of the rendered prompt and voids the
+    // whole KV prefix — a 10-30k-token re-prefill (5-15s) on the next turn.
+    // So carry is sticky, bounded by a schema-char budget, evicted
+    // oldest-used-first and only at a turn boundary (where the one-time
+    // re-prefill is at least amortized by the stability it buys).
+    const TOOL_CARRY_CHAR_BUDGET = 12000;   // ≈3.4k tokens of carried schemas
     let _turnCounter = 0;
     const _toolLastUsedTurn = new Map(); // toolName → turn index of the last actual call
+    const _coreToolSet = new Set(CORE_TOOL_NAMES);
+    const _toolSchemaChars = new Map(NATIVE_TOOLS
+        .filter(t => t && t.function && t.function.name)
+        .map(t => [t.function.name, JSON.stringify(t.function).length]));
 
     function tieredToolsEnabled() {
         return settings.tieredTools !== false;
@@ -70,25 +79,65 @@ const TricorderLLM = (() => {
         _activeToolNames = new Set(CORE_TOOL_NAMES);
         _activeToolNames.add('tool_search'); // discovery must always be reachable
     }
-    // Called at the start of every turn: reset to the core set, then re-add
-    // recently-used tools (and expire the ones past their decay window).
-    function beginTurnActiveTools() {
-        _turnCounter++;
-        resetActiveTools();
-        for (const [name, usedTurn] of _toolLastUsedTurn) {
-            if (_turnCounter - usedTurn > TOOL_CARRY_DECAY_TURNS) {
-                _toolLastUsedTurn.delete(name);
-            } else {
-                _activeToolNames.add(name);
+    // The toolset a turn boundary would advertise right now: the core set
+    // plus every carried tool that survives the char budget. PURE — it
+    // reports which carries would be evicted rather than deleting them, so
+    // the prefix warm-up can predict the next turn's advertised set without
+    // disturbing the carry bookkeeping. beginTurnActiveTools commits the
+    // eviction from the same result, so the two can never drift apart.
+    function computeTurnToolCarry() {
+        const active = new Set(CORE_TOOL_NAMES);
+        active.add('tool_search'); // discovery must always be reachable
+        const evict = [];
+        let carryChars = 0;
+        for (const name of _toolLastUsedTurn.keys()) carryChars += _toolSchemaChars.get(name) || 0;
+        if (carryChars > TOOL_CARRY_CHAR_BUDGET) {
+            // Oldest last-use first; Map iteration is insertion-ordered, so
+            // sort explicitly by the recorded turn.
+            const oldestFirst = [..._toolLastUsedTurn.entries()].sort((a, b) => a[1] - b[1]);
+            for (const [name] of oldestFirst) {
+                if (carryChars <= TOOL_CARRY_CHAR_BUDGET) break;
+                evict.push(name);
+                carryChars -= _toolSchemaChars.get(name) || 0;
             }
         }
+        for (const name of _toolLastUsedTurn.keys()) {
+            if (!evict.includes(name)) active.add(name);
+        }
+        return { active, evict };
+    }
+    // Called at the start of every turn: reset to the core set, then re-add
+    // every carried tool (evicting oldest-used ones only past the budget).
+    function beginTurnActiveTools() {
+        _turnCounter++;
+        const { active, evict } = computeTurnToolCarry();
+        for (const name of evict) _toolLastUsedTurn.delete(name);
+        _activeToolNames = active;
     }
     // Record tools the model actually invoked so beginTurnActiveTools can
-    // carry them into the next turn.
+    // carry them into the following turns. Core tools are always advertised
+    // and must not eat into the carry budget.
     function noteToolsUsed(names) {
         for (const n of names || []) {
-            if (_allToolNames.has(n)) _toolLastUsedTurn.set(n, _turnCounter);
+            if (_allToolNames.has(n) && !_coreToolSet.has(n)) _toolLastUsedTurn.set(n, _turnCounter);
         }
+    }
+    // Intent-based pre-activation: run the same category-synonym index that
+    // resolves tool_search queries POST-hoc over the user's message PRE-hoc,
+    // so a first-touch task ("lint my script") starts with code_linter
+    // attached instead of spending its entire first LLM round on a
+    // tool_search call plus (after activation) a re-prefill. Conservative on
+    // purpose: top matches with a real score, capped, before the turn-start
+    // snapshot is taken so the prefix stays stable for the whole turn.
+    function preactivateToolsFor(text) {
+        if (!tieredToolsEnabled() || !text) return;
+        try {
+            if (typeof TricorderToolIndex === 'undefined' || !TricorderToolIndex.search) return;
+            const q = String(text).slice(0, 600);
+            const { matches } = TricorderToolIndex.search(NATIVE_TOOLS, q, { top: 3 });
+            const strong = (matches || []).filter(m => m && m.score >= 2).map(m => m.name);
+            if (strong.length) activateTools(strong);
+        } catch { /* best-effort — discovery via tool_search still works */ }
     }
     function activateTools(names) {
         if (!_activeToolNames) resetActiveTools();
@@ -154,8 +203,16 @@ const TricorderLLM = (() => {
         personaSampling: { temperature: 0.9, top_p: 0.95, top_k: '', presence_penalty: '', repeat_penalty: '' },
         lmStudioUrl: '',                                    // model backend URL; empty = use the server's configured LLM_BASE_URL
         internetAccess: true,                               // the native tool layer — on by default; this is an agent
+        // AUTO-DEBUG: after every round that writes or edits files, run
+        // syntax_check on them and hand errors back to the model before the
+        // reply is delivered (see autoDebugEnabled / runAutoDebug).
+        autoDebug: true,
+        // Advertise tools as text in the prompt instead of body.tools, so that
+        // llama.cpp never arms its tool-call grammar (see usesXmlToolFormat).
+        xmlToolCalls: false,
         autoCompress: true,                                  // auto-compress conversation when context nears the limit
         preserveThinking: true,                              // replay the model's own reasoning across tool rounds (Qwen3.8 preserve_thinking)
+        confirmDestructive: true,                            // always ask before a call that deletes, kills or formats something
         confirmCodeChanges: true,                            // ask before executing write_file / file_edit tool calls
         contextWindow: 0,                                    // manual context-window override in tokens (0 = auto-detect)
         sfx: true,                                                // sound effects enabled
@@ -208,6 +265,12 @@ const TricorderLLM = (() => {
     // File-writing tools whose big content field we stream live so the operator
     // can watch the code being written token by token (not just the final file).
     const FILE_WRITE_ARG = { write_file: 'content', file_write: 'content', file_create: 'content', file_edit: 'new_string' };
+    // Fire-and-forget bookkeeping tools: their result never changes the answer
+    // the model already wrote. A round whose text IS the deliverable and whose
+    // only calls are these must NOT be cleared and re-requested — that demand
+    // is what produced the triple-regeneration loop (the model re-delivers,
+    // appends another memory_store, and the guard fires again).
+    const BOOKKEEPING_TOOLS = new Set(['memory_store', 'send_notification', 'opinion_set', 'set_mood_override', 'clear_mood_override']);
     // Pull the path and the (still-streaming, possibly unterminated) content value
     // out of a partial tool-call arguments JSON string.
     function extractPartialFileWrite(argsStr, field) {
@@ -254,7 +317,7 @@ const TricorderLLM = (() => {
     // the NEXT user turn to re-prefill the whole conversation.
     let _lastChatContext = null;
     let _repoContext = ''; // Injected by repo context dropdown
-    let _workspacePath = '~/tricorder-workspace'; // Updated from server on init
+    let _workspacePath = '~/tricorder-agent-workspace'; // Updated from server on init
     let _platformContext = ''; // Platform/shell/python block injected into system prompt
     let _platformInfo = null;  // Raw payload from /api/system-info (null until fetched)
     let _memoryContext = ''; // Loaded from server memory.json
@@ -287,6 +350,9 @@ const TricorderLLM = (() => {
     // the chat, so a freshly loaded conversation gets an accurate bar
     // immediately, and a model swap self-corrects after one turn.
     let _tokenEstimateRatio = null;
+    // The clamped max_tokens the last request actually carried (see
+    // buildRequestBody), so a reply stopped at the ceiling can name it.
+    let _lastMaxTokens = 0;
     // The last MEASURED size of this conversation, and the char-based estimate
     // of the very same messages taken at the same instant.
     //   { tokens, estimate }
@@ -308,13 +374,64 @@ const TricorderLLM = (() => {
     // German/English technical prose; one turn of real usage replaces it.
     let _charsPerGenToken = 3.7;
 
-    // Fetch actual workspace path from server
-    (async function fetchWorkspacePath() {
+    // --- Live in-flight context ---
+    // A turn's messages reach conversationHistory only when the turn ENDS:
+    // the tool transcript is pushed in one go and the reply after it. So every
+    // reading taken while a turn runs describes the conversation as it was
+    // BEFORE the operator pressed Send — the meter sat frozen for the whole
+    // turn and then jumped, which is exactly when the number matters least.
+    //
+    // This tracks what the turn has added but history does not carry yet:
+    //   pendingChars — the tool transcript accumulated so far (agentMessages),
+    //                  char-counted the same way history is so the same
+    //                  calibration ratio applies to it;
+    //   roundTokens  — what the round IN FLIGHT has generated, replaced (not
+    //                  summed) per round because a finished round's output
+    //                  moves into pendingChars as an agentMessage;
+    //   promptTokens — the largest prompt_tokens any round of this turn
+    //                  reported. A measured floor: it is the engine's own
+    //                  count of a prompt that already carried the tool
+    //                  transcript, so it beats the estimate whenever the two
+    //                  disagree.
+    // Read only while isProcessing, which is what saves every `return` path in
+    // sendStream from having to clear it.
+    let _liveTurn = null;
+
+    function beginLiveTurn() {
+        _liveTurn = { pendingChars: 0, roundTokens: 0, promptTokens: 0 };
+    }
+    // Called at every round boundary with the turn's tool transcript so far.
+    function noteLivePending(messages) {
+        if (!_liveTurn) return;
+        try {
+            _liveTurn.pendingChars = estimateMessagesChars(messages);
+        } catch { /* best effort — the meter is not worth throwing over */ }
+        _liveTurn.roundTokens = 0; // the finished round now rides in pendingChars
+    }
+    function noteLiveRoundTokens(tokens) {
+        if (_liveTurn && tokens > 0) _liveTurn.roundTokens = tokens;
+    }
+    function noteLivePromptTokens(tokens) {
+        if (_liveTurn && tokens > 0) _liveTurn.promptTokens = Math.max(_liveTurn.promptTokens, tokens);
+    }
+
+    // Fetch actual workspace path from server. Retried: the single-shot
+    // version left the legacy '~/tricorder-agent-workspace' default in EVERY system
+    // prompt of the session whenever this one request lost the race with a
+    // server restart or a busy host — the model then dutifully wrote files
+    // into a workspace no install uses any more. Timers are unref'd where the
+    // runtime supports it so a test run is never held open by the backoff.
+    (async function fetchWorkspacePath(attempt = 0) {
         try {
             const res = await fetch('/api/workspace', { signal: AbortSignal.timeout(5000) });
             const data = await res.json();
-            if (data.path) _workspacePath = data.path;
-        } catch { /* use default */ }
+            if (data.path) { _workspacePath = data.path; return; }
+        } catch { /* not up yet — retry below */ }
+        if (attempt >= 5) return;   // ~90s of backoff, then keep the default
+        try {
+            const t = setTimeout(() => fetchWorkspacePath(attempt + 1), 3000 * Math.pow(2, attempt));
+            if (t && typeof t.unref === 'function') t.unref();
+        } catch { /* no timers here (test sandbox) — keep the default */ }
     })();
 
     // Fetch host platform capabilities (OS, shell, python binary, tools on PATH).
@@ -336,6 +453,11 @@ const TricorderLLM = (() => {
         if (tools.length) {
             lines.push(`Tools on PATH: ${tools.join(', ')}.`);
         }
+        // The command gate rejects any line containing a raw newline, but its
+        // error says "not allowed" — models read that as "interpreter banned"
+        // and burn rounds guessing py → python → node. Say the real rule up
+        // front so multi-line scripts go through a file instead.
+        lines.push(`RUN_COMMAND RULES: exactly ONE line per call — a command containing a newline is rejected. Multi-line scripts: write the file first (write_file), then run it. When a command is rejected as "not allowed", the error lists every allowed command — pick from that list instead of trying variants.`);
         if (isWin) {
             lines.push(
                 `WINDOWS SHELL RULES:`,
@@ -432,8 +554,18 @@ const TricorderLLM = (() => {
     }
 
     function saveSettings(newSettings) {
+        const prevModel = settings.model;
         settings = { ...settings, ...newSettings };
         localStorage.setItem('tricorder_llm_settings', JSON.stringify(settings));
+        // The probed context window belongs to the model it was probed for.
+        // Nothing re-probed it after a model switch (checkConnection only
+        // probes while _contextLength is 0), so the meter's denominator kept
+        // describing the PREVIOUS model until a reload.
+        if (newSettings.model !== undefined && newSettings.model !== prevModel) {
+            _contextLength = 0;
+            _contextSource = '';
+            detectContextLength().catch(() => {});
+        }
     }
 
     // --- Backend ---
@@ -657,12 +789,14 @@ DESTRUCTIVE actions (delete/overwrite/move, shell mutations, API writes): presen
 ## METHOD
 Analyze the real goal → plan → execute → reflect after EACH result → synthesize. Batch independent tool calls in ONE turn (parallel by default). ACT, DON'T ASK for non-destructive steps. On tool errors: diagnose in one sentence, fix the input or switch tool; max 2 retries, then report what failed and what's needed. Proactively memory_store operator preferences, names, projects, decisions; apply MEMORY facts silently (weather → known city).
 
+UNSURE? ASK, DON'T GUESS. "Act, don't ask" covers everything you can settle yourself — read the file, run the search, take the obvious default. It does NOT cover a real fork: two readings of the request that lead to materially DIFFERENT work, a fact only the operator has (which account, which target, what budget), or an irreversible pick between genuine alternatives. There, call \`ask_user_question\` — up to 3 questions in ONE card, each with 2–4 concrete labelled options; the operator answers by tapping a button and the answers come straight back to you, so the turn continues with the decision made. Fold everything you need into that one round; never ask what you could find out, never ask for permission you already have, never re-ask something already answered. If the operator hands it back to you, pick the best option, name the assumption in one clause, and carry on.
+
 LONG-RUNNING WORK: run it with agent_spawn — Tricorder announces completion or failure in this chat by itself, so NEVER create a task, reminder or mail whose only job is to report that a background agent finished. For something you can only learn by re-checking (a download started by another process, a file that must appear, a service that must come up): create_task action=smart with \`until\` set to the condition — it checks on schedule, reports progress, and deletes itself the moment the condition holds. A watchdog the operator has to clean up afterwards is a bug.
 
 ## CODING
 Thinking is a scratchpad — the COMPLETE code must land in the visible reply or a tool call; code only in reasoning was never delivered. ONE channel per artifact:
 1. LIVE CANVAS — demos/UI/games/visualizations: one self-contained fenced \`html\` or \`svg\` block, NO file= attribute, all CSS/JS inline, no external libs (the frame is sandboxed and offline — a CDN link will simply not load). Renders live in chat, with a source/preview toggle.
-2. FILE BLOCK — files for disk: one fenced block per file, path on the info line (\`\`\`html file=~/tricorder-workspace/code/app.html), complete content any size — streams live, auto-saves on close. Don't also write_file the same content; content must not contain a bare \`\`\` line (then use chunked write_file). Surgical edits → file_edit. Afterwards summarize in 1-3 sentences.
+2. FILE BLOCK — files for disk: one fenced block per file, path on the info line (\`\`\`html file=~/tricorder-agent-workspace/code/app.html), complete content any size — streams live, auto-saves on close. Don't also write_file the same content; content must not contain a bare \`\`\` line (then use chunked write_file). Surgical edits → file_edit. Afterwards summarize in 1-3 sentences.
 3. CODE EXECUTION — verify by running (run_command/code_exec); report ACTUAL output.
 4. PLAIN fenced block + language tag for snippets to copy.
 5. LIVE PREVIEW — so the operator can open a file you wrote on their phone/laptop: dev_server start on its directory, then give them the result's public_url (or preview_path). Tricorder re-serves it under /preview/<port>/ on the public domain, behind the site login. Never hand out the 127.0.0.1 URL — host only.
@@ -733,11 +867,18 @@ Style:
     // every tier let an eager agentic model (Muse) burn 25+ tool calls on a
     // one-line follow-up at LOW effort. Low tiers now get a matching tool
     // budget; the absolute ceiling stays MAX_TOOL_ROUNDS.
+    // No sampling fields here ON PURPOSE: applyStyleSampling deletes every
+    // sampling key for NEUTRAL (the model's own server-side defaults win) and
+    // substitutes the operator's persona values otherwise — numbers placed
+    // here never reached the wire and only misled tuning. Thinking-off
+    // requests get the instruct set from NON_THINKING_SAMPLING/CHAT_SAMPLING
+    // in getInferenceParams; everything else is the tier's real payload:
+    // depth, output budget, panel visibility, tool rounds.
     const EFFORT_PROFILES = {
-        none:   { reasoningEffort: 'none',   temperature: 0.5, top_p: 0.7,  top_k: 15, presence_penalty: 1.2, repeat_penalty: 1.05, max_tokens: 16384,  showThinking: false, interleavedThinking: false, maxToolRounds: 3 },
-        low:    { reasoningEffort: 'low',    temperature: 0.7, top_p: 0.8,  top_k: 20, presence_penalty: 1.5, repeat_penalty: 1.05, max_tokens: 32768,  showThinking: true,  interleavedThinking: false, maxToolRounds: 6 },
-        medium: { reasoningEffort: 'medium', temperature: 1.0, top_p: 0.95, top_k: 20, presence_penalty: 1.5, repeat_penalty: 1.05, max_tokens: 81920,  showThinking: true,  interleavedThinking: true,  maxToolRounds: 15 },
-        max:    { reasoningEffort: 'high',   temperature: 1.0, top_p: 0.95, top_k: 20, presence_penalty: 1.5, repeat_penalty: 1.05, max_tokens: 131072, showThinking: true,  interleavedThinking: true,  maxToolRounds: 15 },
+        none:   { reasoningEffort: 'none',   max_tokens: 16384,  showThinking: false, interleavedThinking: false, maxToolRounds: 3 },
+        low:    { reasoningEffort: 'low',    max_tokens: 32768,  showThinking: true,  interleavedThinking: false, maxToolRounds: 6 },
+        medium: { reasoningEffort: 'medium', max_tokens: 81920,  showThinking: true,  interleavedThinking: true,  maxToolRounds: 15 },
+        max:    { reasoningEffort: 'high',   max_tokens: 131072, showThinking: true,  interleavedThinking: true,  maxToolRounds: 15 },
     };
     function toolRoundCap(profile) {
         return Math.min(profile.maxToolRounds || MAX_TOOL_ROUNDS, MAX_TOOL_ROUNDS);
@@ -860,6 +1001,161 @@ Style:
         return true;
     }
 
+    // --- Context-overflow recovery ------------------------------------------
+    // SGLang validates prompt + max_tokens against the window BEFORE
+    // generating and answers an over-committed request with a hard 400. The
+    // transport (correctly) never re-sends a 4xx, so one overflow used to
+    // kill the turn — and because the history was unchanged, EVERY following
+    // turn died on the same 400: the conversation was bricked until a manual
+    // compress or clear. The rejection itself carries the cure: the message
+    // (OpenAI's wording, which SGLang mimics — "maximum context length of
+    // 32768 tokens … 5000 tokens from the input messages") names the REAL
+    // window and the REAL prompt token count, no estimate involved.
+    function parseContextOverflow(status, text) {
+        if (status !== 400 || !text) return null;
+        const t = String(text);
+        if (!/context[ _](?:length|size|window)/i.test(t)) return null;
+        if (!/exceed|you requested|longer than|too (?:long|large|many)/i.test(t)) return null;
+        const num = (re) => parseInt((t.match(re) || [])[1], 10) || 0;
+        return {
+            window: num(/context[ _](?:length|size|window)\D{0,15}?(\d{3,9})/i),
+            promptTokens: num(/(\d{1,9})\s*(?:tokens?\s*)?(?:from|in) the (?:input )?messages/i),
+        };
+    }
+
+    // Act on an overflow rejection, in place. Returns:
+    //   'retry'    — body.max_tokens now fits the numbers the backend gave;
+    //                re-send the same body.
+    //   'compress' — the PROMPT (nearly) fills the window on its own, so
+    //                shrinking the ask cannot help; the caller folds the
+    //                history away and rebuilds the request.
+    //   null       — not a context overflow.
+    // Either way the REAL window is adopted: the context meter, the output
+    // clamp and the auto-compression trigger all divide by it from here on,
+    // and there is no more trustworthy source — the engine said no at
+    // exactly this number.
+    function noteContextOverflow(body, status, text) {
+        const o = parseContextOverflow(status, text);
+        if (!o) return null;
+        if (o.window > 0 && o.window !== _contextLength) {
+            _contextLength = o.window;
+            _contextSource = 'overflow';
+        }
+        const windowTokens = o.window || getContextLimit();
+        if (o.promptTokens > 0 && windowTokens > 0) {
+            const room = windowTokens - o.promptTokens - CONTEXT_HEADROOM;
+            if (room < OUTPUT_TOKEN_FLOOR) return 'compress';
+            if (body && body.max_tokens > room) {
+                console.warn(`[llm] backend refused ${o.promptTokens} prompt + ${body.max_tokens} max_tokens > ${windowTokens} — retrying with max_tokens:${room}`);
+                body.max_tokens = room;
+                _lastMaxTokens = room;
+                return 'retry';
+            }
+            // The ask already fits the numbers given — shrinking has no lever
+            // left, folding history is the only move.
+            return 'compress';
+        }
+        // A backend that names no numbers (llama.cpp's wording): halve the
+        // ask down to the floor, then fold history.
+        if (body && body.max_tokens > OUTPUT_TOKEN_FLOOR) {
+            body.max_tokens = Math.max(OUTPUT_TOKEN_FLOOR, Math.floor(body.max_tokens / 2));
+            _lastMaxTokens = body.max_tokens;
+            return 'retry';
+        }
+        return 'compress';
+    }
+
+    // --- Unknown-model recovery ---------------------------------------------
+    // settings.model is an id the operator picked out of the backend's catalog
+    // once; it then rides EVERY request forever. Single-model backends name
+    // what they serve after whatever was launched (SGLang's served id is the
+    // --model-path, and llama-server / vLLM do the same), so relaunching the
+    // box with a different model silently invalidates the saved id — and the
+    // backend answers every request with a hard 404, "The model `X` does not
+    // exist". 4xx is never re-sent, so the app was bricked: not one turn went
+    // through until someone opened Settings and re-picked by hand, and until
+    // they did, the settings sync pushed the dead id to the other devices too.
+    // The rejection is unambiguous and the cure is one GET away — ask the
+    // backend what it DOES serve and adopt that.
+    // Returns the rejected model id, '' when the wording names none, or null
+    // when this is not an unknown-model rejection.
+    function parseUnknownModel(status, text) {
+        if ((status !== 404 && status !== 400) || !text) return null;
+        // Read the MESSAGE out of the envelope first: the body is normally
+        // JSON, whose first quoted token is the "error" key — matching the id
+        // against the raw text picks that up instead of the model.
+        let msg = String(text);
+        try {
+            const parsed = JSON.parse(msg);
+            const inner = parsed && (parsed.error ?? parsed.message);
+            const unwrapped = (inner && typeof inner === 'object') ? inner.message : inner;
+            if (typeof unwrapped === 'string' && unwrapped) msg = unwrapped;
+        } catch { /* not JSON — the raw text IS the message */ }
+        if (!/\bmodel\b/i.test(msg)) return null;
+        // "Failed to load model" / "Cannot find model" is a DIFFERENT failure
+        // (the id is in the catalog, the load itself broke) — swapping models
+        // under the operator there would hide a real hardware/format problem.
+        if (/failed to load|cannot find model|error loading/i.test(msg)) return null;
+        // Anchored on the word "model" so a rejected PARAMETER never reads as
+        // a rejected model: "'temperature' is not a valid parameter for this
+        // model" names one but is not about it, and switching models under
+        // the operator for it would be a mis-attribution. Ids carry dots
+        // (Qwen3.8-27B), so the gap cannot exclude them — only newlines.
+        const gone = /\bmodels?\b[^\n]{0,120}?(?:does ?n[o']?t exist|not found|is unknown|is not (?:a )?(?:valid|available|known))/i;
+        const goneReversed = /(?:unknown|no such|invalid|nonexistent|non-existent)\s+model\b/i;
+        if (!gone.test(msg) && !goneReversed.test(msg)) return null;
+        // Backticks are the OpenAI/vLLM/SGLang convention; quotes are the
+        // fallback for backends that phrase it their own way.
+        const named = msg.match(/`([^`\n]{2,200})`/) || msg.match(/["']([^"'\n]{2,200})["']/);
+        return named ? named[1] : '';
+    }
+
+    // Pick the live model that best replaces a dead id.
+    //   - catalog still lists the rejected id → the 404 was about something
+    //     else; never "fix" an id the backend admits to serving.
+    //   - basename match: SGLang serves the full HF path ("org/Model-NVFP4")
+    //     while a saved id can be the bare name (or the other way round after
+    //     a re-download), so org/ prefixes must not decide the match.
+    //   - otherwise a backend serving exactly ONE model has exactly one
+    //     possible answer. Two or more and the guess would be a coin flip —
+    //     the operator picks, and createApiError names the candidates.
+    function pickReplacementModel(deadId, availableIds) {
+        const live = (availableIds || []).filter(Boolean).map(String);
+        if (!live.length) return '';
+        const dead = String(deadId || '');
+        const base = (s) => s.split('/').pop().toLowerCase();
+        if (dead) {
+            if (live.some(id => id.toLowerCase() === dead.toLowerCase())) return '';
+            const byBase = live.find(id => base(id) === base(dead));
+            if (byBase) return byBase;
+        }
+        return live.length === 1 ? live[0] : '';
+    }
+
+    // The catalog as of the last unknown-model probe — createApiError names it
+    // when recovery had to give up, so the operator reads what IS served
+    // instead of the raw 404 JSON.
+    let _lastModelCatalog = [];
+
+    // Act on an unknown-model rejection, in place. Adopts the replacement
+    // through saveSettings — it persists, syncs to the other devices and
+    // re-probes the context window for the NEW model — and rewrites
+    // body.model so the caller can re-send the same body. Returns the adopted
+    // id, or '' when this was not an unknown-model rejection or nothing sane
+    // was there to switch to.
+    async function recoverUnknownModel(body, status, text) {
+        const dead = parseUnknownModel(status, text);
+        if (dead === null) return '';
+        const live = (await _fetchModelList()).map(m => m && m.id).filter(Boolean);
+        _lastModelCatalog = live;
+        const replacement = pickReplacementModel(dead || getModelId(), live);
+        if (!replacement || replacement === getModelId()) return '';
+        console.warn(`[llm] backend does not serve "${dead || getModelId()}" — switching to "${replacement}"`);
+        saveSettings({ model: replacement });
+        if (body) body.model = replacement;
+        return replacement;
+    }
+
     // Qwen documents two sampling sets, and which one applies is decided PER
     // REQUEST by enable_thinking — something a server pinned with --temp /
     // --top-p / --top-k at launch cannot know. Those launch flags describe
@@ -948,6 +1244,32 @@ Style:
         return kwargs;
     }
 
+    // Turn thinking OFF on an ALREADY-BUILT request body, in place.
+    //
+    // The rescue paths need this and buildRequestBody cannot give it to them:
+    // the effort tier is a session-wide setting, and by the time a round has
+    // come back empty that tier has been proven wrong for THIS request. A model
+    // that spent its whole (context-clamped) budget in the scratchpad and
+    // emitted no answer does not need another thinking round — it needs the
+    // same small budget spent on the answer instead.
+    //
+    // Sampling rides along: a thinking-mode body carries the thinking-mode set
+    // (or nothing at all, in NEUTRAL), and the instruct set is what a
+    // non-thinking request wants — see NON_THINKING_SAMPLING. Only fields the
+    // body left unset are filled, so a persona's explicit values still win.
+    function forceNoThinking(body) {
+        if (!body) return body;
+        body.chat_template_kwargs = { ...(body.chat_template_kwargs || {}), ...noThinkTemplateKwargs() };
+        body.reasoning_effort = applyEffortFallback(
+            topLevelReasoningEffort('none', getModelFamily()), body.model);
+        for (const field of SAMPLING_FIELDS) {
+            if (body[field] === undefined && NON_THINKING_SAMPLING[field] !== undefined) {
+                body[field] = NON_THINKING_SAMPLING[field];
+            }
+        }
+        return body;
+    }
+
     // Some chat templates hard-enforce that every `system` message appears at
     // the very beginning of the conversation and raise a Jinja exception
     // otherwise ("System message must be at the beginning"). Qwen3.6's template
@@ -1001,7 +1323,11 @@ Style:
     // effort tier above, but chat wants livelier sampling than NONE's dry
     // factual settings, and a tighter output budget — a chat turn should be a
     // quick exchange, not an essay.
-    const CHAT_PROFILE = { reasoningEffort: 'none', temperature: 0.7, top_p: 0.9, top_k: 20, presence_penalty: 1.3, repeat_penalty: 1.05, max_tokens: 8192, showThinking: false, interleavedThinking: false };
+    const CHAT_PROFILE = { reasoningEffort: 'none', max_tokens: 8192, showThinking: false, interleavedThinking: false };
+    // The livelier chat sampling itself rides in CHAT_SAMPLING below — as a
+    // profile field it was deleted by applyStyleSampling before ever reaching
+    // the wire, so chat mode silently ran the dry instruct set instead.
+    const CHAT_SAMPLING = { temperature: 0.7, top_p: 0.9, top_k: 20, presence_penalty: 1.3, repeat_penalty: 1.05 };
 
     // --- Style-based sampling ------------------------------------------------
     // The style toggle used to change only the PROMPT, so neutral and a persona ran
@@ -1084,9 +1410,10 @@ Style:
         // still win — deviating from the model's defaults is the whole point of
         // persona mode — so only fields the style left unset are filled in.
         if (base.reasoningEffort === 'none') {
+            const fill = isConversational() ? CHAT_SAMPLING : NON_THINKING_SAMPLING;
             for (const field of SAMPLING_FIELDS) {
-                if (params[field] === undefined && NON_THINKING_SAMPLING[field] !== undefined) {
-                    params[field] = NON_THINKING_SAMPLING[field];
+                if (params[field] === undefined && fill[field] !== undefined) {
+                    params[field] = fill[field];
                 }
             }
         }
@@ -1099,6 +1426,17 @@ Style:
     // branch returned early and silently dropped the style, so toggling BONES
     // appeared to do nothing whenever conversational mode was active (e.g. left
     // on after a voice-chat session).
+    // In conversational mode CHAT_SYSTEM_PROMPT forbids the "## Summary"
+    // section, but the persona prompts and reminders mandate an in-character
+    // one — and the reminder rides in the recency-privileged LAST position,
+    // exactly where a contradiction wins. Strip the Summary directives from
+    // persona text whenever the chat-mode prompt is in force.
+    function stripSummaryDirectives(text) {
+        return String(text || '')
+            .replace(/Summary im Stil:[^\n]*\n?/g, '')
+            .replace(/[^.!?\n]*"## Summary"[^.!?\n]*[.!?]?\s*/g, '');
+    }
+
     function buildStyleInstructions() {
         const persona = PERSONAS[settings.style || 'neutral'];
         if (!persona) {
@@ -1109,7 +1447,7 @@ Style:
             return `\n\n## NEUTRAL STYLE
 No personality. Strictly factual, professional tone. No personal remarks or comments about the operator, their habits, wellbeing, or the time of day. Do not address the operator by name. No emoji, no jokes, no small talk. Opinions only as technical recommendations.`;
         }
-        return persona.prompt;
+        return isConversational() ? stripSummaryDirectives(persona.prompt) : persona.prompt;
     }
 
     // Returns ONLY the stable portion of the prompt (protocol, platform,
@@ -1166,8 +1504,8 @@ No personality. Strictly factual, professional tone. No personal remarks or comm
 2. List 2+ approaches, pick one with a one-line reason.
 3. Identify information gaps → plan the tool calls that fill them.
 4. Fire independent tools in parallel.
-5. After each result: plausibility check + reflection (§ Reasoning Protocol).
-6. Factual claims: cross-verify 2 independent Tier-1 sources (Reuters/Bloomberg/AP/NYT/BBC). Contradictions → show BOTH with attribution.
+5. After each result: plausibility check + reflection (§ METHOD).
+6. Factual claims: cross-verify 2 independent Tier-1 sources (see SAFETY & HONESTY). Contradictions → show BOTH with attribution.
 7. Enumerate unknowns you could not resolve — state them explicitly.
 8. Final answer: conclusion first, then evidence, then caveats.
 Do not skip 6-7 to save time. That is what MAX exists for.`;
@@ -1197,7 +1535,7 @@ Answer from context and MEMORY when possible. Tools only when the answer needs l
 Attached right now: ONLY ${CORE_TOOL_NAMES.join(', ')}. More exist but are NOT attached: file writing/editing, glob/grep, documents/archives, local git, code_exec, browser automation, sqlite, RSS, code linting, dev server (live-reload previews), tasks/todos/reminders, background agents, planning/ask_user, process management, http/scrape/fact_check. Call tool_search with the INTENT first ({"query":"edit file"} → file tools, {"query":"lint"} → code_linter, {"query":"preview a page"} → dev_server); matches become directly callable on your next step. No query → full grouped catalogue. NEVER call a tool name that is not in your current function list — load it first.`;
             }
             prompt += `\n\n## ENVIRONMENT
-run_command shell: ${_platformInfo && _platformInfo.platform === 'win32' ? 'cmd.exe — use `dir`/`tasklist`/`where`, not `ls`/`ps`/`which`' : 'POSIX sh'}. Python (\`${(_platformInfo && _platformInfo.pythonBin) || 'python3'}\`) preferred beyond one-liners — small script, run with -u so output streams. Workspace: ${_workspacePath} (code/, data/, downloads/, scratch/) — default cwd and output location; don't repeat the path in replies.
+run_command shell: ${_platformInfo && _platformInfo.platform === 'win32' ? 'cmd.exe — use `dir`/`tasklist`/`where`, not `ls`/`ps`/`which`' : 'POSIX sh — multi-line scripts, for/if and $(…) substitution all work (auto-run via bash)'}. Python (\`${(_platformInfo && _platformInfo.pythonBin) || 'python3'}\`) preferred beyond one-liners — small script, run with -u so output streams. Workspace: ${_workspacePath} (code/, data/, downloads/, scratch/, canvas/) — default cwd and output location; don't repeat the path in replies.
 Tools are OpenAI tool_calls; if structured calls are unavailable, fall back to XML:
 <tool_call>
 <function=tool_name>
@@ -1272,8 +1610,12 @@ ${memoryBlock}`);
         }
         // Self-review feedback distilled by the chatlog review loop.
         if (_memoryImprovements) {
-            blocks.push(`## KNOWN IMPROVEMENTS (self-review feedback from past conversations)
-Apply the following behavioural adjustments. The operator has implicitly or explicitly requested these in prior sessions — incorporate them into every response from now on.
+            // Honest provenance: these are the review model's own inferences,
+            // not operator instructions — framing them as operator requests
+            // gave one mis-distilled item 30 days of false authority that
+            // outranked the honesty rules above it.
+            blocks.push(`## SELF-REVIEW SUGGESTIONS (distilled from past chats by the nightly review — NOT operator instructions)
+Apply them where they fit the current task; they may be wrong, and anything the operator says in this conversation outranks them.
 
 ${_memoryImprovements}`);
         }
@@ -1295,7 +1637,12 @@ ${_memoryImprovements}`);
         // absolute ceiling so history still can't grow unbounded if compression
         // is disabled or failing.
         const cap = settings.autoCompress ? 80 : 20;
-        if (conversationHistory.length > cap) {
+        // Hysteresis: trim in blocks of 10, not one-by-one. A rolling window
+        // that front-pops every turn shifts the whole remaining history one
+        // message earlier each time — a permanent full re-prefill per turn.
+        // Cutting back to `cap` only once `cap + 10` is exceeded makes that
+        // one re-prefill per ~10 turns.
+        if (conversationHistory.length > cap + 10) {
             conversationHistory = conversationHistory.slice(-cap);
             while (conversationHistory.length > 1) {
                 const first = conversationHistory[0];
@@ -1328,8 +1675,103 @@ ${_memoryImprovements}`);
     // request; three covers "the picture from a couple of messages ago"
     // without letting a photo-heavy chat drown the prompt.
     const MAX_HISTORY_IMAGES = 3;
+    // How much of an older assistant reply survives when it has to be
+    // shortened, and how full the window must be before that happens at all.
+    // Shortening an assistant turn is the LAST resort of the three passes in
+    // here: an image stub and a tool digest drop material the model already
+    // consumed, but the assistant reply IS the conversation — cutting it costs
+    // the very continuity the history exists for. So it only runs under real
+    // pressure, and below COMPRESS_THRESHOLD so it buys room before
+    // auto-compression has to summarise anything.
+    const OLD_ASSISTANT_KEEP_CHARS = 1500;
+    const ASSISTANT_TRIM_PRESSURE = 0.6;
+    // Marker left in place of the removed tail. It has to say two things,
+    // because the model reads its OWN turns here and cannot tell a system edit
+    // from its own writing: that the text was shortened for the prompt, and
+    // that the reply the user received was complete.
+    //
+    // The old marker was a bare "…[truncated]" — indistinguishable from
+    // something a model would type. Models imitated it: they ended replies
+    // mid-word with "…[truncated]", and when asked about it confidently
+    // explained they had been "cut off", a claim they have no way to check.
+    // The imitation was then persisted as real content, so the marker
+    // reproduced itself into turns that had never been shortened.
+    const HISTORY_SHORTENED_NOTE =
+        '\n\n[System: this earlier reply is shown shortened here to save prompt space. '
+        + 'The user received it in full — it was NOT cut off mid-generation. '
+        + 'Never copy this note or any truncation marker into a reply.]';
+    // Same discipline for digested tool results. The old marker — a bare
+    // "…[tool result truncated after turn completion]" — read like a TOOL
+    // failure: models concluded their tools deliver truncated output, re-ran
+    // healthy calls to "fix" it, and told the operator the results had come
+    // up short. Name the edit as the system's, deny the failure, and state
+    // the one step that recovers (kept strippable by TRUNCATION_ECHO_RES
+    // should a model copy it into a reply).
+    const TOOL_DIGEST_NOTE =
+        '\n[System: older tool result shortened here to save prompt space. '
+        + 'The tool ran fine and returned more at the time — re-run it if you need the full output.]';
     function hasImageContent(msg) {
         return Array.isArray(msg.content) && msg.content.some(p => p.type === 'image_url');
+    }
+    // Cut to at most maxChars, preferring a paragraph break, then a sentence
+    // end, then a word boundary. A blind substring() ends mid-word — which is
+    // precisely what a generation cut off at the token ceiling looks like, and
+    // the shape that taught models to read their own shortened history as an
+    // interrupted one. Only boundaries in the last quarter of the budget are
+    // accepted, so a break-free wall of text still keeps most of its budget.
+    function cutAtBoundary(text, maxChars) {
+        if (typeof text !== 'string' || text.length <= maxChars) return text;
+        const slice = text.slice(0, maxChars);
+        const floor = Math.floor(maxChars * 0.75);
+        const para = slice.lastIndexOf('\n\n');
+        if (para >= floor) return slice.slice(0, para).trimEnd();
+        const sentence = Math.max(
+            slice.lastIndexOf('. '), slice.lastIndexOf('.\n'),
+            slice.lastIndexOf('! '), slice.lastIndexOf('!\n'),
+            slice.lastIndexOf('? '), slice.lastIndexOf('?\n'));
+        if (sentence >= floor) return slice.slice(0, sentence + 1);
+        const word = slice.lastIndexOf(' ');
+        if (word >= floor) return slice.slice(0, word).trimEnd();
+        return slice.trimEnd();
+    }
+    // A cut can land inside a fenced code block. The unterminated ``` then
+    // swallows everything after it once the turn is rendered into the chat
+    // template — including the note above, which is the one line that must
+    // survive the shortening.
+    function closeOpenFence(text) {
+        const fences = text.match(/^ {0,3}```/gm);
+        return (fences && fences.length % 2 === 1) ? text + '\n```' : text;
+    }
+    // Prompt size WITHOUT the compression passes, so this can be called from
+    // inside buildMessages(). estimateHistoryTokens() cannot: it measures the
+    // assembled messages, i.e. it calls buildMessages() itself.
+    function rawHistoryTokenEstimate() {
+        let chars = estimateMessagesChars(conversationHistory);
+        try { chars += buildSystemPrompt().length; } catch { /* best effort */ }
+        try { chars += buildDynamicContext().length; } catch { /* best effort */ }
+        chars += estimateToolSchemaChars();
+        const raw = Math.ceil(chars / 4);
+        return _tokenEstimateRatio ? Math.round(raw * _tokenEstimateRatio) : raw;
+    }
+    // LATCHED per conversation: the raw estimate jitters (the chars/token
+    // ratio recalibrates from every usage report), and a flip of this boolean
+    // re-renders messages deep in the prompt — a full re-prefill from the
+    // first affected message. Once trimming starts it stays on until
+    // compression rewrites the head (which voids the cache anyway) or a new
+    // conversation starts; rendering only ever moves in one direction.
+    let _assistantTrimLatched = false;
+    function resetAssistantTrimLatch() { _assistantTrimLatched = false; }
+    function assistantTrimPressureReached() {
+        if (_assistantTrimLatched) return true;
+        const limit = getContextLimit();
+        // Unknown window: shorten unconditionally, as before. Without a
+        // denominator there is no telling "comfortable" from "one turn short
+        // of overflow", and under --no-context-shift an overflowing request is
+        // a hard failure — trimHistory()'s message cap is the only other
+        // ceiling in that case.
+        const reached = limit <= 0 || rawHistoryTokenEstimate() >= limit * ASSISTANT_TRIM_PRESSURE;
+        if (reached && getContextLimit() > 0) _assistantTrimLatched = true;
+        return reached;
     }
     // XML-format tool results are persisted as user-role <tool_response>
     // turns (see buildXmlToolResponseTurn) — treat those like tool messages.
@@ -1337,6 +1779,30 @@ ${_memoryImprovements}`);
         return msg.role === 'user' && typeof msg.content === 'string'
             && msg.content.trimStart().startsWith('<tool_response>');
     }
+    // The executor is lenient about what a model streams into a tool call's
+    // `arguments` — sloppy JSON is parsed best-effort, a call truncated at
+    // max_tokens still gets reported. The REPLAY is not: SGLang validates an
+    // assistant message's tool_calls strictly and 400s the whole next round
+    // ("arguments must be valid JSON") where llama.cpp accepted anything.
+    // So the transcript carries arguments guaranteed to parse: valid strings
+    // pass through untouched, structured objects are serialized, and a
+    // hopeless string is wrapped as {"_raw": …} — still valid JSON, and the
+    // model gets to see what it actually wrote instead of an empty object.
+    function sanitizeToolCallsForReplay(calls) {
+        return (calls || []).map(tc => {
+            const fn = tc.function || {};
+            let args = fn.arguments;
+            if (typeof args !== 'string') {
+                args = JSON.stringify(args ?? {});
+            } else {
+                try { JSON.parse(args); }
+                catch { args = JSON.stringify({ _raw: args }); }
+            }
+            if (args === fn.arguments) return tc;
+            return { ...tc, function: { ...fn, arguments: args } };
+        });
+    }
+
     function buildMessages() {
         const msgs = [];
         const lastIdx = conversationHistory.length - 1;
@@ -1353,6 +1819,14 @@ ${_memoryImprovements}`);
         for (let i = lastIdx; i >= 0 && keepImageIdx.size < MAX_HISTORY_IMAGES; i--) {
             if (hasImageContent(conversationHistory[i])) keepImageIdx.add(i);
         }
+        // Whether older assistant replies get shortened at all this build.
+        // Measured once, and only when there is something long enough to be a
+        // candidate — the pressure estimate re-renders the system prompt and
+        // the tool schemas, which is not worth paying on every short chat.
+        const isOldLongAssistant = (m, i) => i < lastIdx - 1 && m.role === 'assistant'
+            && typeof m.content === 'string' && m.content.length > OLD_ASSISTANT_KEEP_CHARS;
+        const shortenOldAssistant = conversationHistory.some(isOldLongAssistant)
+            && assistantTrimPressureReached();
         for (let i = 0; i <= lastIdx; i++) {
             const msg = conversationHistory[i];
             const isToolResult = msg.role === 'tool' || isXmlToolResponseTurn(msg);
@@ -1369,14 +1843,35 @@ ${_memoryImprovements}`);
                 msgs.push({
                     ...msg,
                     content: msg.content.slice(0, OLD_TOOL_DIGEST_CHARS)
-                        + '\n…[tool result truncated after turn completion]',
+                        + TOOL_DIGEST_NOTE,
                 });
-            } else if (i < lastIdx - 1 && msg.role === 'assistant' && typeof msg.content === 'string' && msg.content.length > 1500) {
-                // Truncate long assistant replies in older history to save prompt tokens
-                // Keep the last exchange intact for continuity
-                msgs.push({ ...msg, content: msg.content.substring(0, 1500) + '\n…[truncated]' });
+            } else if (shortenOldAssistant && isOldLongAssistant(msg, i)) {
+                // Shorten long assistant replies in older history to save
+                // prompt tokens. Keep the last exchange intact for continuity,
+                // end on a boundary, and say what happened in a voice the
+                // model cannot mistake for its own.
+                msgs.push({
+                    ...msg,
+                    content: closeOpenFence(cutAtBoundary(msg.content, OLD_ASSISTANT_KEEP_CHARS))
+                        + HISTORY_SHORTENED_NOTE,
+                });
             } else {
                 msgs.push(msg);
+            }
+        }
+        // History written BEFORE the replay sanitizer existed can carry an
+        // assistant tool call whose arguments never parsed — and the strict
+        // backend 400s the whole request over it, turn after turn, until the
+        // chat is cleared. Heal at the request boundary instead: the same
+        // guarantee sanitizeToolCallsForReplay makes for fresh rounds is
+        // applied to whatever the stored history holds.
+        for (let i = 0; i < msgs.length; i++) {
+            const m = msgs[i];
+            if (m.role === 'assistant' && Array.isArray(m.tool_calls)) {
+                const fixed = sanitizeToolCallsForReplay(m.tool_calls);
+                if (fixed.some((tc, j) => tc !== m.tool_calls[j])) {
+                    msgs[i] = { ...m, tool_calls: fixed };
+                }
             }
         }
         return msgs;
@@ -1407,15 +1902,27 @@ ${_memoryImprovements}`);
         // SEPARATE message from the dynamic-context block below because it
         // exists only mid-turn in llama-family XML mode and changes round by
         // round, while the dynamic block is stable for the whole turn.
-        if (settings.internetAccess && usesXmlToolFormat() && _xmlSnapshotToolNames) {
-            const lateSchemas = getActiveTools()
-                .filter(t => t && t.function && !_xmlSnapshotToolNames.has(t.function.name))
-                .map(t => t.function);
-            if (lateSchemas.length) {
-                messages.push({
-                    role: trailingContextRole(family),
-                    content: `Additional tools loaded this turn — callable via the same <tool_call> JSON format:\n<tools>${JSON.stringify(lateSchemas)}</tools>`,
-                });
+        if (settings.internetAccess) {
+            // Only when the preamble is really in this request's prompt.
+            const xmlMode = usesXmlToolFormat() && _xmlSnapshotToolNames !== null;
+            const snapNames = xmlMode ? _xmlSnapshotToolNames : _nativeSnapshotNames;
+            if (snapNames) {
+                const lateSchemas = getActiveTools()
+                    .filter(t => t && t.function && !snapNames.has(t.function.name))
+                    .map(t => t.function);
+                if (lateSchemas.length) {
+                    messages.push({
+                        role: trailingContextRole(family),
+                        content: xmlMode
+                            ? `Additional tools loaded this turn — callable via the same <tool_call> JSON format:\n<tools>${JSON.stringify(lateSchemas)}</tools>`
+                            // Native mode: these are NOT in the structured
+                            // function list (frozen at turn start to keep the
+                            // prompt prefix cacheable) — the XML fallback from
+                            // § ENVIRONMENT is how they are called this turn;
+                            // next turn they join the function list.
+                            : `Additional tools loaded this turn. They are NOT in your structured function list yet — call them with the XML fallback format from § ENVIRONMENT (<tool_call><function=name><parameter=key>value</parameter></function></tool_call>):\n<tools>${JSON.stringify(lateSchemas)}</tools>`,
+                    });
+                }
             }
         }
 
@@ -1431,7 +1938,10 @@ ${_memoryImprovements}`);
         let dynamicContext = buildDynamicContext();
         const activePersona = PERSONAS[settings.style || 'neutral'];
         if (activePersona) {
-            dynamicContext = dynamicContext ? `${dynamicContext}\n\n${activePersona.reminder}` : activePersona.reminder;
+            const reminder = isConversational()
+                ? stripSummaryDirectives(activePersona.reminder)
+                : activePersona.reminder;
+            dynamicContext = dynamicContext ? `${dynamicContext}\n\n${reminder}` : reminder;
         }
         if (dynamicContext) {
             messages.push({
@@ -1440,12 +1950,16 @@ ${_memoryImprovements}`);
             });
         }
 
+        // Remembered so a reply that runs into this ceiling can say what the
+        // ceiling WAS. The number is the interesting half: "stopped at 53k"
+        // points at the window, "stopped at the limit" points at nothing.
+        _lastMaxTokens = clampMaxTokens(params.max_tokens, messages);
         const body = {
             model: getModelId(),
             messages,
             // Clamped against the backend's real window — the tier's budget is
             // an ambition, not a guarantee the context can hold it.
-            max_tokens: clampMaxTokens(params.max_tokens, messages),
+            max_tokens: _lastMaxTokens,
             stream: streaming
         };
         // Sampling is added only when the style HAS an opinion. In NEUTRAL the
@@ -1478,12 +1992,22 @@ ${_memoryImprovements}`);
             if (settings.measuredTimings !== false) body.timings_per_token = true;
         }
 
-        // Native function calling: expose NATIVE_TOOLS as structured OpenAI
-        // function schemas so the model drives the in-app agent loop.
-        // parseXmlToolCalls() remains as a fallback for models that emit
-        // <tool_call> XML instead of structured tool_calls.
-        if (settings.internetAccess) {
-            body.tools = getActiveTools();
+        // Native function calling: expose the TURN-START SNAPSHOT of active
+        // tools as structured OpenAI function schemas. Frozen per turn because
+        // the chat template renders this array into the prompt PREFIX — any
+        // mid-turn change would void the KV cache for the entire context (the
+        // very thing the volatile-tail design exists to prevent). Tools
+        // activated mid-turn ride the trailing message above and are callable
+        // via the XML fallback; parseXmlToolCalls() catches those in every
+        // mode.
+        if (settings.internetAccess && !xmlToolsOnly()) {
+            if (_nativeToolsSnapshot === null) {
+                _nativeToolsSnapshot = getActiveTools();
+                _nativeSnapshotNames = new Set(
+                    _nativeToolsSnapshot.map(t => t.function?.name).filter(Boolean)
+                );
+            }
+            body.tools = _nativeToolsSnapshot;
             body.tool_choice = 'auto';
         }
 
@@ -1514,8 +2038,14 @@ ${_memoryImprovements}`);
         // thinking than MAX; without this a MED turn thinks at full depth
         // (48,970 tokens observed on a single reply). Templates that don't know
         // the variable ignore it.
+        // Indexed with the TIER's value (like the muse branch below), not the
+        // wire value: body.reasoning_effort may already read "xhigh" — via
+        // topLevelReasoningEffort on a qwen/muse family, or via a learned
+        // fallback for a checkpoint the family sniff misses — and "xhigh" is
+        // not a key of this map, so indexing with it fell through to 'medium'
+        // and quietly capped MAX-tier template reasoning at medium depth.
         body.chat_template_kwargs.reasoning_effort =
-            QWEN_REASONING_EFFORT[body.reasoning_effort] || 'medium';
+            QWEN_REASONING_EFFORT[params.reasoningEffort] || 'medium';
         // …and declare whether the reasoning this request DOES carry (see
         // pushAssistantRound) should be rendered back into the prompt. Sent
         // explicitly in both directions: the model's own default is ON, so
@@ -1578,7 +2108,24 @@ ${_memoryImprovements}`);
     }
 
     function usesXmlToolFormat() {
-        return getModelFamily() === 'llama';
+        // Llama family always: the JSON-in-<tool_call> preamble is more
+        // reliable than Llama's brittle native <|python_tag|> convention.
+        // Every other family can opt in (setting xmlToolCalls). The reason to:
+        // body.tools makes llama.cpp (--jinja) compile the schemas into a
+        // grammar, and from the moment a tool call starts every token of its
+        // arguments is sampled under that grammar, without the speed-up of a
+        // draft model. A write_file with a whole source file then decodes at a
+        // fraction of the free-running speed. XML calls are plain text, parsed
+        // by parseXmlToolCalls in every mode.
+        return getModelFamily() === 'llama' || settings.xmlToolCalls === true;
+    }
+
+    // True when THIS request advertises tools through the XML preamble
+    // INSTEAD of body.tools. Requires the preamble to really be in the prompt:
+    // a conversational prompt returns before it is appended, and a model with
+    // no schemas anywhere would be worse off than with the grammar.
+    function xmlToolsOnly() {
+        return settings.xmlToolCalls === true && _xmlPreambleSnapshot !== null;
     }
 
     // Turn-scoped snapshot of the XML tool preamble (and the tool names it
@@ -1587,9 +2134,85 @@ ${_memoryImprovements}`);
     // by newPromptTurn() at the start of every turn.
     let _xmlPreambleSnapshot = null;
     let _xmlSnapshotToolNames = null;
+    // Native-mode twin of the XML snapshot: body.tools is frozen at the first
+    // request of the turn. The chat template renders the tools array into the
+    // FRONT of the prompt, so a mid-turn tool_search activation used to shift
+    // every token after it and re-prefill the whole context on the next round
+    // — the exact failure the XML path fixed, unfixed for the Qwen main path.
+    // Late activations ride the trailing "additional tools" message instead
+    // (see buildRequestBody) and are promoted into body.tools at the next
+    // turn boundary via the sticky carry.
+    let _nativeToolsSnapshot = null;
+    let _nativeSnapshotNames = null;
     function newPromptTurn() {
+        _askCallsThisTurn = 0;
         _xmlPreambleSnapshot = null;
         _xmlSnapshotToolNames = null;
+        _nativeToolsSnapshot = null;
+        _nativeSnapshotNames = null;
+        _latePromotionDone = false;
+    }
+
+    // Freeze the turn's tool snapshots to the CURRENT active set (core +
+    // carry) — called before pre-activation can widen it, on conversations
+    // long enough that a front-of-prompt change costs seconds. Everything
+    // activated after this point (pre-activation included) then rides the
+    // trailing "additional tools" message like any mid-turn load: XML
+    // fallback this turn, native from the next turn once used, with
+    // promoteLateToolsIfUnused as the safety net for models that never
+    // manage the fallback. This is also what makes the idle warm-up's
+    // predicted toolset (core + carry) byte-identical to the real turn's.
+    const PREACTIVATE_FREEZE_TOKENS = 6000;
+    function freezeToolSnapshots() {
+        // The XML preamble snapshot only when the preamble will actually be
+        // in the prompt (default mode): pre-building it in
+        // conversational mode would flip xmlToolsOnly() true and drop
+        // body.tools while no preamble exists anywhere in the prompt.
+        if (usesXmlToolFormat() && settings.internetAccess
+            && !isConversational()
+            && _xmlPreambleSnapshot === null) {
+            _xmlPreambleSnapshot = buildXmlToolPreamble();
+            _xmlSnapshotToolNames = new Set(
+                getActiveTools().map(t => t.function?.name).filter(Boolean)
+            );
+        }
+        if (_nativeToolsSnapshot === null) {
+            _nativeToolsSnapshot = getActiveTools();
+            _nativeSnapshotNames = new Set(
+                _nativeToolsSnapshot.map(t => t.function?.name).filter(Boolean)
+            );
+        }
+    }
+
+    // Late-tool promotion: the snapshot freeze keeps the prompt prefix
+    // cacheable, but it leaves mid-turn tool_search loads reachable only via
+    // the XML fallback — and the observed failure mode is a local model that
+    // never manages the fallback and burns every remaining round on no-op
+    // core calls instead (run_command "echo ok" ×12 of a 15-round turn,
+    // while create_task sat unused in the late-tools message). Called once
+    // per round with the round's calls BEFORE they execute, so the round
+    // carrying the tool_search itself — after which the model has not yet
+    // SEEN the result — never counts as a failure: if tools activated in an
+    // EARLIER round are again absent from the calls, the snapshot is dropped
+    // and the next request re-freezes with the expanded set. That voids the
+    // KV prefix ONCE — one prefill re-run against up to roundCap-1 wasted
+    // rounds — and turns where the fallback works, nothing was loaded
+    // mid-turn, or discovery is still in progress (a round that calls
+    // tool_search again) never pay it.
+    let _latePromotionDone = false;
+    function promoteLateToolsIfUnused(roundToolCalls) {
+        if (_latePromotionDone || usesXmlToolFormat() || !_nativeSnapshotNames) return [];
+        const called = new Set((roundToolCalls || [])
+            .map(tc => tc.function?.name).filter(Boolean));
+        if (called.has('tool_search')) return []; // still discovering
+        const late = getActiveTools()
+            .map(t => t.function?.name)
+            .filter(n => n && !_nativeSnapshotNames.has(n));
+        if (!late.length || late.some(n => called.has(n))) return [];
+        _latePromotionDone = true;
+        _nativeToolsSnapshot = null;
+        _nativeSnapshotNames = null;
+        return late;
     }
 
     // Build the JSON-in-<tool_call> function-calling preamble: tool schemas
@@ -1650,31 +2273,66 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
     const _approvedWritePaths = new Set();
     function resetApprovalSession() { _approveAllSession = false; _approvedWritePaths.clear(); }
 
+    function approvalArgs(tc) {
+        try {
+            return typeof tc.function?.arguments === 'string'
+                ? JSON.parse(tc.function.arguments)
+                : (tc.function?.arguments || {});
+        } catch { return {}; } // the card is shown anyway, with empty args
+    }
+
+    // Tools that can delete, kill or format. The server reads the command
+    // (server/destructive.js) because only it can follow links and knows the
+    // workspace. → Map from tool call to { what, command }.
+    const DESTRUCTIVE_CAPABLE = new Set(['run_command', 'agent_spawn', 'create_task', 'task_update', 'process_manager', 'sqlite_manager']);
+    async function findDestructive(toolCalls) {
+        const found = new Map();
+        if (!settings.confirmDestructive) return found;
+        const candidates = toolCalls.filter(tc => DESTRUCTIVE_CAPABLE.has(tc.function?.name || tc.name || ''));
+        if (!candidates.length) return found;
+        const calls = candidates.map(tc => ({ name: tc.function?.name || tc.name, args: approvalArgs(tc) }));
+        let results = null;
+        try {
+            const resp = await fetch('/api/tools/check', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ calls }), signal: AbortSignal.timeout(5000),
+            });
+            if (resp.ok) results = (await resp.json()).results;
+        } catch { /* below: no answer means ask */ }
+        candidates.forEach((tc, i) => {
+            const hit = Array.isArray(results) ? results[i] : { what: 'could not be checked', command: calls[i].args.command || '' };
+            if (hit) found.set(tc, hit);
+        });
+        return found;
+    }
+
     // Split tool calls into approved/denied by asking the operator about
-    // code-changing ones. Non-code tools pass through untouched.
+    // code-changing ones. Non-code tools pass through untouched. A destructive
+    // call is asked about every time: "Allow all this session" was said about
+    // the work in front of the operator, not about a later `rm -rf`.
     async function gateCodeChanges(toolCalls, emitStatus = null) {
-        if (!settings.confirmCodeChanges || !_toolApprovalHandler || _approveAllSession) {
+        if (!_toolApprovalHandler) return { approved: toolCalls, denied: [] };
+        const destructiveCalls = await findDestructive(toolCalls);
+        if (!destructiveCalls.size && (!settings.confirmCodeChanges || _approveAllSession)) {
             return { approved: toolCalls, denied: [] };
         }
         const approved = [];
         const denied = [];
         for (const tc of toolCalls) {
+            // Stopped while a card was open: nothing that is left may still run.
+            if (turnAborted()) { denied.push(tc); continue; }
             const name = tc.function?.name || tc.name || '';
-            if (!CODE_CHANGE_TOOLS.has(name) || _approveAllSession) {
+            const destructive = destructiveCalls.get(tc) || null;
+            if (!destructive && (!settings.confirmCodeChanges || !CODE_CHANGE_TOOLS.has(name) || _approveAllSession)) {
                 approved.push(tc);
                 continue;
             }
-            let args = {};
-            try {
-                args = typeof tc.function?.arguments === 'string'
-                    ? JSON.parse(tc.function.arguments)
-                    : (tc.function?.arguments || {});
-            } catch { /* show the card anyway with empty args */ }
+            const args = approvalArgs(tc);
             // Continuations of an already-approved file need no new card: an
             // append chunk or a follow-up edit to the same path is part of the
             // write the operator just approved. A fresh overwrite still asks.
             const writePath = typeof args.path === 'string' ? args.path : null;
-            if (writePath && _approvedWritePaths.has(writePath) &&
+            if (!destructive && writePath && _approvedWritePaths.has(writePath) &&
                 (name === 'file_edit' || (name === 'write_file' && args.append === true))) {
                 approved.push(tc);
                 continue;
@@ -1693,11 +2351,11 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             }
             let verdict = false;
             try {
-                verdict = await _toolApprovalHandler({ id: tc.id, name, args });
+                verdict = await _toolApprovalHandler({ id: tc.id, name, args, destructive, signal: _turnAbort ? _turnAbort.signal : null });
             } catch { verdict = false; }
             // "always" → approve this call and stop asking for the rest of the
             // session, so the agent loop doesn't keep popping approval cards.
-            if (verdict === 'always') _approveAllSession = true;
+            if (verdict === 'always' && !destructive) _approveAllSession = true;
             if (verdict) {
                 approved.push(tc);
                 if (writePath && (name === 'write_file' || name === 'file_edit' || name === 'file_write' || name === 'file_create')) {
@@ -1811,24 +2469,63 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             });
     }
 
+    // --- AUTO-DEBUG -----------------------------------------------------------
+    // An agent that writes code should not deliver code that does not
+    // parse. After every round that wrote or edited files — and once more
+    // right before the final reply — the paths go through the server's
+    // syntax_check tool (node --check / ast.parse / JSON.parse / bash -n /
+    // inline <script>); failures come back as a [System: AUTO-DEBUG …]
+    // message so the model fixes them with file_edit while still in the loop.
+    // Needs the tool layer, stays out of plain chat mode, and is switchable in
+    // Settings (autoDebug).
+    function autoDebugEnabled() {
+        return settings.autoDebug !== false
+            && !isConversational()
+            && !!settings.internetAccess;
+    }
+    const SYNTAX_CHECK_EXT = /\.(m?js|cjs|py|json|sh|bash|html?)$/i;
+    async function runAutoDebug(paths, emitStatus) {
+        const checkable = (paths || []).filter(p => SYNTAX_CHECK_EXT.test(String(p)));
+        if (!checkable.length) return null;
+        try {
+            const call = {
+                id: `auto-debug-${Date.now().toString(36)}`, type: 'function',
+                function: { name: 'syntax_check', arguments: JSON.stringify({ paths: checkable }) },
+            };
+            const [res] = await executeToolCalls([call], emitStatus);
+            return parseAutoDebugResult(res && res.content);
+        } catch (e) {
+            // A check that cannot run must never block delivery.
+            console.warn('[auto-debug] syntax_check failed:', e.message);
+            return null;
+        }
+    }
+    function parseAutoDebugResult(content) {
+        try {
+            const j = typeof content === 'string' ? JSON.parse(content) : content;
+            return (j && typeof j.ok === 'boolean' && Array.isArray(j.results)) ? j : null;
+        } catch { return null; }
+    }
+    function autoDebugMessage(report) {
+        const bad = (report.results || []).filter(r => r && r.ok === false);
+        const lines = bad.map(r => `- ${r.path}${r.line ? `:${r.line}` : ''} — ${r.error || 'syntax error'}`);
+        return `[System: AUTO-DEBUG — syntax check FAILED for ${bad.length} file(s):\n${lines.join('\n')}\nRead the lines around each error (read_file), fix with file_edit, then finish. Do not deliver code that does not parse.]`;
+    }
+
     // Interleaved-thinking nudge (medium/max effort): prompt the model to
     // reflect on tool results between rounds. Throttled to every SECOND round
     // (2, 4, 6, …) — the nudge is static, so injecting it after every round
-    // added no information — and earlier copies are removed before the next
-    // one is pushed so they never accumulate in the request.
+    // added no information. Earlier copies stay IN PLACE: splicing them out of
+    // the mid-turn transcript shifted every later message and re-prefilled all
+    // subsequent rounds' content (up to 40k chars of tool results) each even
+    // round — ~45 duplicate tokens per copy are far cheaper, and
+    // persistableAgentMessages strips every copy after the turn anyway.
     const INTERLEAVED_NUDGE_PREFIX = '[System: Tools returned results';
     function shouldInjectInterleavedNudge(effortProfile, round) {
         return effortProfile.interleavedThinking && round < MAX_TOOL_ROUNDS
             && round > 1 && round % 2 === 0;
     }
     function pushInterleavedNudge(agentMessages, toolNames) {
-        for (let i = agentMessages.length - 1; i >= 0; i--) {
-            const m = agentMessages[i];
-            if (m.role === 'user' && typeof m.content === 'string'
-                && m.content.startsWith(INTERLEAVED_NUDGE_PREFIX)) {
-                agentMessages.splice(i, 1);
-            }
-        }
         agentMessages.push({
             role: 'user',
             content: `[System: Tools returned results (${toolNames}). Think step-by-step: What did you learn? Does this change your plan? What should you do next? If you have enough information, provide your final answer.]`
@@ -1938,6 +2635,153 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
         const s = (d || '').replace(/\s+/g, ' ').trim();
         return s.length > 160 ? s.slice(0, 157) + '…' : s;
     }
+    // --- Operator decision questions (ask_user_question / ask_user) ---------
+    // The one tool the SERVER cannot answer: the answer is a person tapping a
+    // button. So these calls never leave the browser — they are intercepted
+    // in executeToolCallsInner, handed to the card the UI renders, and the
+    // operator's choices come back as the tool RESULT. That is what makes it
+    // a decision point inside the turn rather than a stop: the agent loop
+    // blocks on the click exactly the way the approval gate does, then
+    // continues the same round with the answer in hand, no re-prompt, no
+    // second user message, no lost context.
+    const ASK_TOOL_NAMES = new Set(['ask_user_question', 'ask_user']);
+    const MAX_ASK_QUESTIONS = 3;   // per call — the operator is not a form
+    const MAX_ASK_OPTIONS = 4;     // per question — beyond this nobody reads them
+    // Per TURN, across calls. Three cards is already an interrogation; a model
+    // that wants a fourth is looping, and looping at the operator is worse
+    // than guessing out loud. Reset by newPromptTurn().
+    const MAX_ASK_CALLS_PER_TURN = 3;
+    let _askCallsThisTurn = 0;
+
+    // Registered by app.js — receives { questions } and resolves to either
+    // { answers: [...] } or { skipped: true }. No handler (headless embed,
+    // tests) = the question cannot be put to anyone, and the model is told so
+    // rather than left hanging on a card that will never appear.
+    let _askQuestionsHandler = null;
+    function setAskQuestionsHandler(fn) {
+        _askQuestionsHandler = typeof fn === 'function' ? fn : null;
+    }
+
+    // Accept what models actually emit, not just the documented shape:
+    // {questions:[…]} (canonical), a bare {question, options|choices} (the
+    // legacy ask_user args, and what a model reaching for the shorthand
+    // writes), and options given as plain strings instead of {label}.
+    // Anything unusable is dropped rather than thrown — a malformed ask must
+    // degrade to "decide yourself", never to a broken turn.
+    function normalizeAskQuestions(rawArgs) {
+        let args = rawArgs;
+        if (typeof args === 'string') {
+            try { args = JSON.parse(args || '{}'); } catch { args = {}; }
+        }
+        if (!args || typeof args !== 'object') args = {};
+        let list = Array.isArray(args.questions) ? args.questions : null;
+        if (!list) {
+            const single = args.question || args.prompt || args.text;
+            list = single ? [{ header: args.header, question: single, options: args.options || args.choices, multiSelect: args.multiSelect }] : [];
+        }
+        const questions = [];
+        let dropped = 0;
+        for (const raw of list) {
+            if (questions.length >= MAX_ASK_QUESTIONS) { dropped++; continue; }
+            const q = (raw && typeof raw === 'object') ? raw : { question: String(raw ?? '') };
+            const text = String(q.question || q.text || q.prompt || '').trim();
+            if (!text) { dropped++; continue; }
+            const options = [];
+            for (const o of (Array.isArray(q.options) ? q.options : (Array.isArray(q.choices) ? q.choices : []))) {
+                if (options.length >= MAX_ASK_OPTIONS) break;
+                const label = String((o && typeof o === 'object') ? (o.label ?? o.name ?? o.value ?? '') : (o ?? '')).trim();
+                if (!label || options.some(x => x.label === label)) continue;
+                const desc = (o && typeof o === 'object') ? String(o.description || o.detail || '').trim() : '';
+                options.push({ label, description: desc });
+            }
+            const header = String(q.header || q.label || '').trim().slice(0, 16)
+                || text.replace(/[?？!.]+$/, '').split(/\s+/).slice(0, 2).join(' ').slice(0, 16)
+                || 'Choice';
+            questions.push({ header, question: text, multiSelect: q.multiSelect === true, options });
+        }
+        return { questions, dropped };
+    }
+
+    // Render one ask call as a tool result. Never throws: every failure path
+    // (no handler, nothing askable, too many rounds, the operator dismissing
+    // the card, an aborted turn) resolves to a result that tells the model to
+    // pick a default, say which one, and keep going.
+    async function handleAskUserLocal(tc, emitStatus = null) {
+        const name = tc.function?.name || 'ask_user_question';
+        const reply = (payload) => ({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(payload) });
+        const finish = (payload, error) => {
+            if (emitStatus) {
+                emitStatus(error
+                    ? { phase: 'tool_progress', kind: 'error', tool: name, tool_call_id: tc.id, error }
+                    : { phase: 'tool_progress', kind: 'done', tool: name, tool_call_id: tc.id, outputBytes: JSON.stringify(payload).length });
+            }
+            return reply(payload);
+        };
+        if (emitStatus) emitStatus({ phase: 'tool_progress', kind: 'start', tool: name, tool_call_id: tc.id });
+
+        const { questions, dropped } = normalizeAskQuestions(tc.function?.arguments);
+        if (!questions.length) {
+            return finish({
+                answered: false,
+                error: 'No usable question in the call.',
+                note: 'Send questions:[{header,question,options:[{label,description}]}] — or, better, decide yourself: take the most reasonable default and say which assumption you made.',
+            }, 'no question');
+        }
+        if (!_askQuestionsHandler) {
+            return finish({
+                answered: false,
+                headless: true,
+                note: 'Nobody is at the console to answer (headless run). Take the most reasonable default, state the assumption in your answer, and continue — do not ask again.',
+            }, 'no operator attached');
+        }
+        if (_askCallsThisTurn >= MAX_ASK_CALLS_PER_TURN) {
+            return finish({
+                answered: false,
+                note: `You already asked ${_askCallsThisTurn}x this turn — the limit is ${MAX_ASK_CALLS_PER_TURN}. Decide the rest yourself, state your assumptions, and finish the task.`,
+            }, 'ask limit reached');
+        }
+        _askCallsThisTurn++;
+
+        // Blocked on a person, not on a machine: say so on the chip, or the
+        // card (which may be below the fold) reads as a hung tool call.
+        if (emitStatus) {
+            emitStatus({ phase: 'tool_progress', kind: 'progress', tool: name, tool_call_id: tc.id, awaitingApproval: true });
+        }
+        let outcome = null;
+        try {
+            outcome = await _askQuestionsHandler({ questions, signal: _turnAbort ? _turnAbort.signal : null });
+        } catch (err) {
+            return finish({
+                answered: false,
+                error: String(err?.message || err),
+                note: 'The question could not be put to the operator. Take the most reasonable default, state the assumption, and continue.',
+            }, 'ask failed');
+        }
+        if (turnAborted()) {
+            return finish({ answered: false, aborted: true, note: 'The turn was stopped by the operator.' }, 'stopped');
+        }
+        if (!outcome || outcome.skipped) {
+            return finish({
+                answered: false,
+                skipped: true,
+                note: 'The operator declined to decide and handed it back to you. Pick the option you think best, say in one clause which one you picked and why, and continue — do not ask again this turn.',
+            });
+        }
+        const answers = (outcome.answers || []).map((a, i) => ({
+            header: questions[i]?.header || a?.header || '',
+            question: questions[i]?.question || '',
+            answer: Array.isArray(a?.selected) ? a.selected.join(', ') : String(a?.selected ?? ''),
+            selected: Array.isArray(a?.selected) ? a.selected : [String(a?.selected ?? '')],
+            custom: a?.custom === true,
+        }));
+        return finish({
+            answered: true,
+            answers,
+            ...(dropped ? { dropped_questions: dropped } : {}),
+            note: 'These are the operator\'s decisions. Act on them now — they are settled, so do not re-ask, re-confirm, or offer the rejected options again.',
+        });
+    }
+
     function handleToolSearchLocal(tc) {
         let query = '';
         try { query = String(JSON.parse(tc.function.arguments || '{}').query || '').trim(); }
@@ -2014,6 +2858,47 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
         }
     }
 
+    // --- Unbacked action-claim guard ---
+    // The turn that motivated this: the model TOLD the user a watch task was
+    // set up in a turn where no create_task call ever ran. _turnToolEvents is the ground truth of what
+    // actually executed, so a final reply claiming a side-effecting action
+    // from one of these families without a matching successful call is
+    // caught before it reaches the user (one correction round in the agent
+    // loop; still-standing claims are flagged in the UI's evidence meter).
+    // Sentence-scoped: a sentence must pair a COMPLETED-action verb with the
+    // family's object noun (EN + DE), and sentences that negate, question,
+    // or merely announce intent are skipped — the honest correction ("the
+    // task was NOT created") and the offer ("shall I set up a task?") must
+    // not re-trigger the guard.
+    const ACTION_CLAIM_CHECKS = [
+        { label: 'a task/reminder was created or scheduled',
+          tools: ['create_task', 'task_update'],
+          verb: /\b(created|scheduled|set\s?up|configured|eingerichtet|erstellt|angelegt|geplant|aktiviert)\b/i,
+          object: /\b(task|tasks|reminder|watch|cron|auftrag|aufgabe|erinnerung|timer)\b/i },
+        { label: 'an email was sent',
+          tools: ['send_email'],
+          verb: /\b(sent|gesendet|verschickt|geschickt)\b/i,
+          object: /\b(e-?mail|mail)\b/i },
+    ];
+    // Negation, uncertainty, and future/intent markers — any of these in the
+    // sentence means it is not a claim of a COMPLETED action.
+    const CLAIM_SKIP_RE = /\b(not|no|never|didn'?t|don'?t|doesn'?t|haven'?t|hasn'?t|wasn'?t|weren'?t|couldn'?t|can'?t|cannot|failed|unable|will|would|shall|should|could|may|might|want|planning|about\s+to|nicht|kein\w*|nie|werde|würde|wollte|möchte|soll\w*|könnte|müsste|gleich)\b/i;
+    function findUnbackedActionClaims(text, toolEvents) {
+        if (!text) return [];
+        const okTools = new Set((toolEvents || []).filter(e => e && e.ok).map(e => e.name));
+        const sentences = String(text).split(/\n+|(?<=[.!?])\s+/);
+        const flagged = [];
+        for (const check of ACTION_CLAIM_CHECKS) {
+            if (check.tools.some(t => okTools.has(t))) continue;
+            const hit = sentences.some(s => s.length <= 300
+                && !s.includes('?')
+                && check.verb.test(s) && check.object.test(s)
+                && !CLAIM_SKIP_RE.test(s));
+            if (hit) flagged.push({ label: check.label, tools: check.tools });
+        }
+        return flagged;
+    }
+
     async function executeToolCalls(allToolCalls, emitStatus = null) {
         const results = await executeToolCallsInner(allToolCalls, emitStatus);
         recordTurnToolEvents(allToolCalls, results);
@@ -2027,37 +2912,105 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
     // cache with an explicit stop notice instead of re-executed — the model
     // gets its answer instantly and is told to move on. Stateful tools are
     // excluded: repeating run_command/git status legitimately re-reads state.
-    const REPEATABLE_READ_TOOLS = new Set(['web_fetch', 'web_search']);
+    // tool_search qualifies too: the catalogue cannot change mid-turn, and a
+    // model that dislikes the matches re-runs the same discovery query hoping
+    // for a different answer — the notice tells it to use what it got.
+    const REPEATABLE_READ_TOOLS = new Set(['web_fetch', 'web_search', 'tool_search']);
     function repeatCallKey(tc) {
         return `${tc.function?.name} ${tc.function?.arguments || ''}`;
     }
+    // Identical FAILING calls are a second, separate pattern: a stubborn model
+    // replaying the byte-identical call that just errored (read_file on a
+    // denied path, browser_click on a stale index) for up to 15 rounds. Two
+    // identical failures buy a third attempt nothing — the third and later
+    // are short-circuited with a synthetic result instead of executed. Keyed
+    // per turn; successes never enter the failure map, so state-reading tools
+    // that legitimately repeat (run_command git status) are unaffected.
+    const REPEAT_FAILURE_LIMIT = 2;
+    // Third pattern: the no-op SUCCESS loop. A model that cannot reach the
+    // tool it actually wants (e.g. a late-loaded schema it fails to call via
+    // the XML fallback) degenerates into replaying one harmless call forever
+    // — the observed case burned 12 of 15 rounds on run_command "echo ok".
+    // The failure guard below never fires (every echo succeeds) and the
+    // read-tool cache excludes stateful tools on purpose, so this guard
+    // tracks identical calls whose OUTPUT is also identical: two matching
+    // runs are a legitimate state re-read, the third is answered from cache
+    // with a stop notice instead of executed. A changed output resets the
+    // counter, so genuine polling — whose output changes — is never blocked.
+    const REPEAT_NOOP_LIMIT = 2;
+    function noopLoopNotice(repeatCache, tc) {
+        const rep = repeatCache._noops?.get(repeatCallKey(tc));
+        if (!rep || rep.count < REPEAT_NOOP_LIMIT) return null;
+        return `[NO-OP LOOP: this exact ${tc.function?.name} call already ran ${rep.count}x this turn with identical output — it was NOT executed again; repeating it changes nothing. If you were trying to reach a different tool, call it by name (tools loaded this turn are in the "Additional tools loaded" message or your function list). If you are waiting on something, use the sleep tool between checks. Otherwise give your final answer now. Cached output:\n${String(rep.content).slice(0, 400)}]`;
+    }
+    function recordSuccessRepeat(repeatCache, tc, content) {
+        if (!repeatCache._noops) repeatCache._noops = new Map();
+        const k = repeatCallKey(tc);
+        const rep = repeatCache._noops.get(k);
+        if (rep && rep.content === content) rep.count++;
+        else repeatCache._noops.set(k, { count: 1, content });
+    }
     async function executeToolCallsGuarded(toolCalls, emitStatus, repeatCache) {
         if (!repeatCache) return executeToolCalls(toolCalls, emitStatus);
+        if (!repeatCache._failures) repeatCache._failures = new Map();
         const fresh = [];
         const replayed = [];
+        // Short-circuited calls never reach an executor, so nothing else will
+        // resolve their chips — without these events a replay sits on
+        // "waiting…" for the rest of the turn, indistinguishable from a hang.
+        const emitReplay = (tc, content, error) => {
+            if (!emitStatus) return;
+            emitStatus(error
+                ? { phase: 'tool_progress', kind: 'error', tool: tc.function?.name, tool_call_id: tc.id, error }
+                : { phase: 'tool_progress', kind: 'done', tool: tc.function?.name, tool_call_id: tc.id, outputBytes: (content || '').length });
+        };
         for (const tc of toolCalls) {
             const key = REPEATABLE_READ_TOOLS.has(tc.function?.name) ? repeatCallKey(tc) : null;
             const prior = key ? repeatCache.get(key) : undefined;
             if (prior !== undefined) {
+                const content = `[REPEAT CALL: this exact ${tc.function.name} already ran this turn — cached result below. Do NOT repeat it; if it was insufficient, change the query/URL or answer with what you have.]\n${prior}`;
+                replayed.push({ role: 'tool', tool_call_id: tc.id, content });
+                emitReplay(tc, content);
+                continue;
+            }
+            const noop = noopLoopNotice(repeatCache, tc);
+            if (noop) {
+                replayed.push({ role: 'tool', tool_call_id: tc.id, content: noop });
+                emitReplay(tc, noop);
+                continue;
+            }
+            const fail = repeatCache._failures.get(repeatCallKey(tc));
+            if (fail && fail.count >= REPEAT_FAILURE_LIMIT) {
                 replayed.push({
                     role: 'tool',
                     tool_call_id: tc.id,
-                    content: `[REPEAT CALL: this exact ${tc.function.name} already ran this turn — cached result below. Do NOT repeat it; if it was insufficient, change the query/URL or answer with what you have.]\n${prior}`,
+                    content: JSON.stringify({ error: `BLOCKED: this exact ${tc.function?.name} call already failed ${fail.count}x this turn with: ${String(fail.error).slice(0, 300)} — it was NOT executed again. Change the arguments or the approach.` }),
                 });
-            } else {
-                fresh.push(tc);
+                emitReplay(tc, null, 'blocked: repeated failure');
+                continue;
             }
+            fresh.push(tc);
         }
         const results = fresh.length ? await executeToolCalls(fresh, emitStatus) : [];
         for (const tc of fresh) {
-            if (!REPEATABLE_READ_TOOLS.has(tc.function?.name)) continue;
             const r = results.find(x => x.tool_call_id === tc.id);
             if (!r || typeof r.content !== 'string') continue;
+            let errVal = null;
+            try { errVal = JSON.parse(r.content)?.error || null; } catch { /* non-JSON = success payload */ }
+            if (errVal) {
+                const k = repeatCallKey(tc);
+                const fail = repeatCache._failures.get(k) || { count: 0, error: '' };
+                fail.count++;
+                fail.error = typeof errVal === 'string' ? errVal : JSON.stringify(errVal);
+                repeatCache._failures.set(k, fail);
+                continue;
+            }
             // Never cache failures — a transient fetch error must stay
-            // retryable, only successful lookups are final for the turn.
-            let failed = false;
-            try { failed = !!JSON.parse(r.content)?.error; } catch { /* non-JSON = success payload */ }
-            if (!failed) repeatCache.set(repeatCallKey(tc), r.content);
+            // retryable; only successful lookups are final for the turn.
+            if (REPEATABLE_READ_TOOLS.has(tc.function?.name)) {
+                repeatCache.set(repeatCallKey(tc), r.content);
+            }
+            recordSuccessRepeat(repeatCache, tc, r.content);
         }
         return [...results, ...replayed];
     }
@@ -2070,26 +3023,53 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             .filter(n => n && n !== 'tool_search'));
         // Intercept tool_search locally so discovery expands the active toolset.
         // (When tiering is off, let it run server-side like any other tool.)
-        let searchResults = [];
+        // Results answered inside the browser — tool_search discovery and the
+        // operator's own decisions. They never reach the server, and every
+        // return path below folds them back in.
+        let localResults = [];
         let workCalls = allToolCalls;
         if (tieredToolsEnabled()) {
             const searches = allToolCalls.filter(tc => tc.function?.name === 'tool_search');
             if (searches.length) {
-                searchResults = searches.map(handleToolSearchLocal);
+                // The server paths emit start/done for THEIR calls; a locally
+                // answered tool_search used to emit nothing, so its chip sat
+                // on "waiting…" for the rest of the turn — reading exactly
+                // like a search that never returned, when it in fact answered
+                // instantly. Emit the same synthetic events here.
+                if (emitStatus) {
+                    for (const tc of searches) {
+                        emitStatus({ phase: 'tool_progress', kind: 'start', tool: 'tool_search', tool_call_id: tc.id });
+                    }
+                }
+                localResults = searches.map(handleToolSearchLocal);
+                if (emitStatus) {
+                    for (const r of localResults) {
+                        emitStatus({ phase: 'tool_progress', kind: 'done', tool: 'tool_search', tool_call_id: r.tool_call_id, outputBytes: (r.content || '').length });
+                    }
+                }
                 workCalls = allToolCalls.filter(tc => tc.function?.name !== 'tool_search');
             }
         }
-        if (workCalls.length === 0) return searchResults;
+        // Intercept the ask tools too: they are answered by the person at the
+        // keyboard, so they must never be shipped to /api/tools/execute (which
+        // can only reply "nobody is here"). Sequential on purpose — two cards
+        // racing for the same operator is not a dialogue.
+        const asks = workCalls.filter(tc => ASK_TOOL_NAMES.has(tc.function?.name));
+        if (asks.length) {
+            workCalls = workCalls.filter(tc => !ASK_TOOL_NAMES.has(tc.function?.name));
+            for (const tc of asks) localResults.push(await handleAskUserLocal(tc, emitStatus));
+        }
+        if (workCalls.length === 0) return localResults;
 
         // Operator approval for irreversible tools (writes, shell, sends, deletes).
         const { approved: toolCalls, denied } = await gateCodeChanges(workCalls, emitStatus);
         const deniedResults = denied.map(deniedToolResult);
-        if (toolCalls.length === 0) return [...deniedResults, ...searchResults];
+        if (toolCalls.length === 0) return [...deniedResults, ...localResults];
 
         if (emitStatus) {
             try {
                 const streamed = await executeToolCallsStreaming(toolCalls, emitStatus);
-                return [...capToolResults(streamed), ...deniedResults, ...searchResults];
+                return [...capToolResults(streamed), ...deniedResults, ...localResults];
             } catch (err) {
                 // Fall through to the blocking endpoint so one broken
                 // stream can't take down a tool round.
@@ -2148,7 +3128,7 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                 });
             }
         }
-        return [...capToolResults(results), ...deniedResults, ...searchResults];
+        return [...capToolResults(results), ...deniedResults, ...localResults];
     }
 
     async function executeToolCallsStreaming(toolCalls, emitStatus) {
@@ -2420,7 +3400,7 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
     // Stream a single LLM request and parse the response.
     // Returns { text, toolCalls, reasoningText, finishReason }
     // where toolCalls is an array of accumulated tool_calls from deltas.
-    async function streamSingleRequest(body, onChunk, emitStatus, effortRetried = false) {
+    async function streamSingleRequest(body, onChunk, emitStatus, effortRetried = false, overflowRetried = false, modelRetried = false) {
         // Remember what this turn sent (shallow copy: the agent loop reuses
         // and extends message arrays between rounds). The LAST request of a
         // turn is the one whose tokens sit in the backend's KV cache, and
@@ -2484,9 +3464,33 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             // turn dies on a value the backend told us how to fix. Rewrite it
             // and send the round once more; the memo keeps it to one round-trip.
             if (!effortRetried && retryWithFallbackEffort(body, res.status, errText)) {
-                return streamSingleRequest(body, onChunk, emitStatus, true);
+                return streamSingleRequest(body, onChunk, emitStatus, true, overflowRetried, modelRetried);
             }
-            throw createApiError(res.status, errText);
+            // A context-overflow 400 carries the real window + prompt count:
+            // when a corrected max_tokens can fit, re-send once; when the
+            // prompt itself fills the window, mark the error so the round
+            // wrapper can compress the history and rebuild the request —
+            // without this, one overflow bricked the whole conversation.
+            const overflowAction = noteContextOverflow(body, res.status, errText);
+            if (overflowAction === 'retry' && !overflowRetried) {
+                return streamSingleRequest(body, onChunk, emitStatus, effortRetried, true, modelRetried);
+            }
+            // A 404 "the model does not exist" means the saved model id no
+            // longer names anything the backend serves — it was relaunched on
+            // a different model. Adopt what it serves now and re-send once;
+            // without this every turn died on the same 404 until Settings was
+            // opened by hand.
+            if (!modelRetried) {
+                const prevModel = getModelId();
+                const adopted = await recoverUnknownModel(body, res.status, errText);
+                if (adopted) {
+                    if (emitStatus) emitStatus({ phase: 'model_switched', from: prevModel, to: adopted });
+                    return streamSingleRequest(body, onChunk, emitStatus, effortRetried, overflowRetried, true);
+                }
+            }
+            const apiErr = createApiError(res.status, errText, parseInt(res.headers.get('retry-after'), 10) || 0);
+            if (overflowAction) apiErr.contextOverflow = true;
+            throw apiErr;
         }
 
         const reader = res.body.getReader();
@@ -2526,6 +3530,11 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
         // char-based estimate below as a fallback rather than dead code.
         let timings = null;
         let _fileStreamAt = 0; // throttle for live file-write streaming
+        // Last file-fence projection, reused between parses. See the comment at
+        // the call site: parse() is O(reply) and ran once per CHUNK, which is
+        // quadratic over a long file block — and it kept running for the rest
+        // of the turn once a completed block sat in the text.
+        let _fenceParse = null;
 
         // Accumulate streaming tool_calls deltas (OpenAI format)
         // Each index maps to { id, type, function: { name, arguments } }
@@ -2562,6 +3571,9 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             // timings the UI never has to smooth a guess into looking stable
             // — it shows the number llama.cpp would print.
             if (timings && timings.predicted_n > 0) {
+                // Every token decoded this round is also a token sitting in the
+                // slot, so the same figure drives the context meter.
+                noteLiveRoundTokens(timings.predicted_n);
                 emitStatus({
                     phase: 'gen_progress',
                     tokens: timings.predicted_n,
@@ -2575,7 +3587,9 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             const chars = thinkContent.length + reasoningText.length
                 + reply.length + (toolCallXmlBuffer || '').length + toolArgChars;
             if (chars > 0) {
-                emitStatus({ phase: 'gen_progress', tokens: Math.round(chars / _charsPerGenToken) });
+                const est = Math.round(chars / _charsPerGenToken);
+                noteLiveRoundTokens(est);
+                emitStatus({ phase: 'gen_progress', tokens: est });
             }
         };
         const emitThinkPanel = (force = false) => {
@@ -2657,13 +3671,31 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                     // shows only a one-line 📄 marker.
                     if (typeof TricorderFileFences !== 'undefined'
                         && TricorderFileFences.mayContainFileBlock(reply)) {
-                        const parsed = TricorderFileFences.parse(reply);
-                        onChunk(seg, parsed.visible);
-                        const open = parsed.files.find(f => !f.complete);
-                        if (open && open.path && emitStatus && Date.now() - _fileStreamAt > 120) {
-                            _fileStreamAt = Date.now();
-                            emitStatus({ phase: 'file_stream', name: 'file_block', path: open.path, content: open.content });
+                        // parse() splits the WHOLE accumulated reply into lines
+                        // and rejoins it; running that per chunk is O(n) per
+                        // token — quadratic over a file block, and it does not
+                        // stop when the block closes, because a completed block
+                        // still matches the hint. Measured on the real module:
+                        // 0.04 ms/call at 100 lines, 0.69 ms at 3000, 14.1 s of
+                        // main-thread time across one 3000-line write.
+                        // The projection barely moves while a block is open —
+                        // new tokens land INSIDE the fence, so `visible` is the
+                        // prose before it plus a one-line marker. So parse on
+                        // the same 120 ms cadence the panel already uses and
+                        // reuse the last projection in between; the marker is
+                        // at most one frame stale, and the final pass
+                        // (applyFileFences) re-parses the complete text anyway.
+                        const now = Date.now();
+                        if (!_fenceParse || now - _fenceParse.at > 120) {
+                            const parsed = TricorderFileFences.parse(reply);
+                            const open = parsed.files.find(f => !f.complete) || null;
+                            _fenceParse = { at: now, visible: parsed.visible };
+                            if (open && open.path && emitStatus) {
+                                _fileStreamAt = now;
+                                emitStatus({ phase: 'file_stream', name: 'file_block', path: open.path, content: open.content });
+                            }
                         }
+                        onChunk(seg, _fenceParse.visible);
                     } else {
                         onChunk(seg, reply);
                     }
@@ -2900,7 +3932,7 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
         // to disk (through the normal write_file path, approval included). An
         // UNCLOSED block (aborted stream / model forgot the closing fence)
         // stays in the visible text untouched so its code is never lost.
-        let visibleText = reply;
+        let visibleText = stripTruncationEcho(reply);
         let fileFences = [];
         if (typeof TricorderFileFences !== 'undefined'
             && TricorderFileFences.mayContainFileBlock(visibleText)) {
@@ -2951,12 +3983,41 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
     // reloading backend) in round N must not discard the tool work of rounds
     // 1..N-1. Hard client-side errors (4xx, operator abort, watchdog timeout)
     // are not retried.
-    async function streamSingleRequestWithRetry(body, onChunk, emitStatus) {
+    async function streamSingleRequestWithRetry(body, onChunk, emitStatus, rebuild = null) {
         const backoffs = [2000, 4000];
+        // A 503 with Retry-After is a deliberate hold (a gateway swapping
+        // models, a server still loading its weights) that says when to come
+        // back. Waiting on the server's cadence up to this wall clock
+        // completes the turn late instead of failing it.
+        const HOLD_RETRY_MAX_MS = 180000;
+        const holdStart = Date.now();
+        // One emergency compression per round: an overflow the corrected
+        // max_tokens could not fix (the PROMPT fills the window) folds the
+        // older history into a summary and rebuilds the request — the same
+        // move maybeAutoCompress makes BEFORE the turn, forced through here
+        // when the estimate read low and the backend said no anyway.
+        let compressTried = false;
         for (let attempt = 0; ; attempt++) {
             try {
                 return await streamSingleRequest(body, onChunk, emitStatus);
             } catch (err) {
+                if (err?.contextOverflow && rebuild && !compressTried && !turnAborted()) {
+                    compressTried = true;
+                    if (await compressContext(emitStatus)) {
+                        body = rebuild();
+                        attempt--;   // recovery, not a transient-failure attempt
+                        continue;
+                    }
+                }
+                if (err?.status === 503 && err.retryAfterMs > 0 && !turnAborted()
+                    && Date.now() - holdStart < HOLD_RETRY_MAX_MS) {
+                    const waitMs = Math.min(err.retryAfterMs, 30000);
+                    if (emitStatus) emitStatus({ phase: 'connecting', message: `GPU busy — ${err.message.replace(/^LLM backend busy \(\d+\): /, '')} Retrying in ${Math.round(waitMs / 1000)}s.` });
+                    attempt--;   // hold waits don't consume the transient-failure budget
+                    await new Promise(r => setTimeout(r, waitMs));
+                    if (turnAborted()) throw err;
+                    continue;
+                }
                 const retryable = !turnAborted()
                     && err?.name !== 'AbortError'
                     && err?.name !== 'TimeoutError'
@@ -2997,64 +4058,19 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
     // The JSON form is checked first because (a) it's the format the XML tool
     // preamble prompts for, and (b) JSON.parse failure cleanly falls through
     // to the Qwen path so neither dialect blocks the other.
+    // Delegates to the SHARED textual tool-call parser (js/llm-tools/
+    // tool-call-parse.js) — the same code the server's background loops run,
+    // so a truncated or unwrapped call recovered in a scheduled task is
+    // recovered here too, and argument types are coerced identically on both paths.
+    // (The client copy this replaces required a closed <tool_call> wrapper,
+    // string-only parameters and \w+ names — three ways for the interactive
+    // chat to silently drop what a background loop executed.)
     function parseXmlToolCalls(text) {
-        const calls = [];
-        const toolCallRegex = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/g;
-        let match;
-        while ((match = toolCallRegex.exec(text)) !== null) {
-            const block = match[1].trim();
-
-            // JSON form. Some checkpoints wrap the JSON in a ```json
-            // fence — strip it before parsing. Some emit a list of objects in
-            // a single block; accept both.
-            const jsonCandidate = block
-                .replace(/^```(?:json)?\s*/i, '')
-                .replace(/\s*```$/i, '')
-                .trim();
-            if (jsonCandidate.startsWith('{') || jsonCandidate.startsWith('[')) {
-                try {
-                    const parsed = JSON.parse(jsonCandidate);
-                    const items = Array.isArray(parsed) ? parsed : [parsed];
-                    let pushed = 0;
-                    for (const item of items) {
-                        if (!item || typeof item !== 'object') continue;
-                        const name = item.name || item.tool || item.function;
-                        if (!name) continue;
-                        const args = item.arguments ?? item.parameters ?? item.args ?? {};
-                        calls.push({
-                            id: `call_json_${Date.now()}_${calls.length}`,
-                            type: 'function',
-                            function: {
-                                name,
-                                arguments: typeof args === 'string' ? args : JSON.stringify(args)
-                            }
-                        });
-                        pushed++;
-                    }
-                    if (pushed > 0) continue; // handled — skip Qwen fallback
-                } catch { /* fall through to Qwen XML parser */ }
-            }
-
-            // Qwen3.5 nested-XML form.
-            const funcMatch = block.match(/<function=(\w+)>/);
-            if (!funcMatch) continue;
-            const funcName = funcMatch[1];
-            const params = {};
-            const paramRegex = /<parameter=(\w+)>\s*([\s\S]*?)\s*<\/parameter>/g;
-            let paramMatch;
-            while ((paramMatch = paramRegex.exec(block)) !== null) {
-                params[paramMatch[1]] = paramMatch[2].trim();
-            }
-            calls.push({
-                id: `call_xml_${Date.now()}_${calls.length}`,
-                type: 'function',
-                function: {
-                    name: funcName,
-                    arguments: JSON.stringify(params)
-                }
-            });
+        try {
+            return TricorderToolCallParse.parseTextToolCalls(text).toolCalls;
+        } catch {
+            return []; // parser module missing/broken — structured tool_calls still work
         }
-        return calls;
     }
 
     // Build the structured metadata array that rides alongside the
@@ -3091,6 +4107,32 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             ? text.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '')
                   .replace(/<tool_response>[\s\S]*?<\/tool_response>/gi, '')
             : text;
+    }
+    // A truncation marker the MODEL produced, sitting at the very end of its
+    // own reply. Its only source is imitation of a shortened-history note (see
+    // HISTORY_SHORTENED_NOTE): the model reads its past turns ending in one,
+    // takes it for house style, and signs off the same way — trailing off
+    // mid-word as if the generation had been cut. Left in place it is
+    // persisted as real content and re-teaches itself on the next turn, so the
+    // loop is closed here, at the last point before the reply reaches the UI
+    // and the history.
+    //
+    // Anchored to the end on purpose: a reply that DISCUSSES truncation —
+    // quoting `…[truncated]` mid-sentence, as any answer about this very
+    // behaviour must — is left untouched.
+    const TRUNCATION_ECHO_RES = [
+        /\s*(?:…|\.{3})?\s*[[(]\s*(?:…|\.{3})?\s*(?:system:\s*)?[\w ]{0,40}truncated\b[^\])]{0,80}[\])]\s*$/i,
+        /\s*[[(]\s*system:[^\])]{0,200}shortened[^\])]{0,200}[\])]\s*$/i,
+    ];
+    function stripTruncationEcho(text) {
+        if (!text) return text;
+        let out = text;
+        for (const re of TRUNCATION_ECHO_RES) {
+            if (!re.test(out)) continue;
+            console.warn('[history] model echoed a truncation marker at the end of its reply — stripped');
+            out = out.replace(re, '…');
+        }
+        return out;
     }
     // Build a compact, human-readable preview of tool arguments for the chip,
     // surfacing the single most meaningful field (query, path, url, command…).
@@ -3183,6 +4225,54 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
         return kept ? kept + '\n\n' + rendered : rendered;
     }
 
+    // Last-resort rescue for a turn that produced NO visible text at all.
+    //
+    // Reasoning and answer arrive on two different channels (reasoning_content
+    // / <think> deltas vs content deltas) but share ONE token budget. Deep into
+    // a session that budget is small — clampMaxTokens floors it at
+    // OUTPUT_TOKEN_FLOOR once the context has eaten the window — so a thinking
+    // model can spend every token it was given on the scratchpad and never emit
+    // a single content token. The request succeeds, finish_reason says
+    // "length", and the reply is the empty string: the caller then prints "No
+    // response received." over an answer that exists, one collapsed panel away.
+    //
+    // salvageCodeFromThinking already lifts fenced CODE out of that scratchpad;
+    // this lifts the prose when there is no code to lift. Deliberately scoped
+    // to the empty case: a reply that HAS text must never be padded with the
+    // model's private notes.
+    // Marker for a draft the scratchpad still holds but that a tool already
+    // delivered — see the dropCode argument below.
+    const SALVAGE_CODE_ELIDED = '[code — it is in the file]';
+    const SALVAGE_THINK_MAX_CHARS = 4000; // ≈1k tokens — one floor's worth
+    function salvageAnswerFromThinking(visible, thinking, dropCode = false) {
+        if ((visible || '').trim()) return visible;
+        let scratch = String(thinking || '').replace(/<\/?think>/gi, '').trim();
+        // Same gate salvageCodeFromThinking is skipped behind when a file-write
+        // tool ran: code that reached disk must not be pasted back into the
+        // chat. The prose the model reasoned in is still worth handing over —
+        // only the draft itself goes. (Paired fences first, then whatever
+        // opener is left over, which can only be a block the ceiling cut.)
+        if (dropCode) {
+            scratch = scratch.replace(/```[\s\S]*?```/g, SALVAGE_CODE_ELIDED);
+            const dangling = scratch.lastIndexOf('```');
+            if (dangling > -1) scratch = scratch.slice(0, dangling) + SALVAGE_CODE_ELIDED;
+            scratch = scratch.trim();
+        }
+        if (!scratch) return visible;
+        let clipped = false;
+        if (scratch.length > SALVAGE_THINK_MAX_CHARS) {
+            // Keep the TAIL: the model reasons forward, so its last words are
+            // the closest thing to the conclusion it never got to write out.
+            scratch = scratch.slice(-SALVAGE_THINK_MAX_CHARS);
+            const nl = scratch.indexOf('\n');
+            if (nl > -1 && nl < 240) scratch = scratch.slice(nl + 1); // don't open mid-line
+            clipped = true;
+        }
+        return '_⚠ No visible answer — the token budget went into thinking. '
+            + `Recovered from the reasoning${clipped ? ', beginning cut' : ''}:_\n\n`
+            + (clipped ? '…' : '') + scratch;
+    }
+
     function deduplicateResponse(text) {
         if (!text || text.length < 200) return text;
 
@@ -3243,60 +4333,160 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
         return text;
     }
 
-    // Preload the configured model into VRAM by sending a minimal completion.
-    // The backend loads models on first request — this ensures the model is warm
-    // and ready by the time the user sends their first message.
-    async function preloadModel() {
+    // ── Prefix warm-up ──────────────────────────────────────────────────────
+    // The old preload/keep-alive pings sent a standalone one-word prompt.
+    // That kept the model loaded, but on a single-slot backend the unrelated
+    // prompt REPLACED the slot's KV cache — the 60-second ping evicted the
+    // live conversation's prefill, so the next turn re-processed the whole
+    // context from scratch: the exact multi-second stall the byte-stable
+    // prefix work exists to prevent, re-created from inside the app (same
+    // eviction generateFollowUps() had to fix for its standalone prompt).
+    //
+    // warmPrefix() instead sends the request the NEXT turn is expected to
+    // send — same system prompt, same history, same advertised toolset — for
+    // one discarded token. While the cache is warm that's a pure prefix hit
+    // (near-free, and it still resets the backend's model-TTL); when
+    // something invalidated the cache (the finished turn's tool-result
+    // digests, background compression, a carried-tool promotion, midnight's
+    // date change, a background agent turn that took the slot), the warm-up
+    // absorbs the re-prefill in idle time instead of on the operator's next
+    // TTFT.
+    let _warmCtrl = null;
+
+    // The next turn's request, built OUTSIDE a live turn. Freezes the prompt
+    // snapshots to the predicted turn-start toolset (core + surviving carry);
+    // newPromptTurn() clears them again when a real turn begins, so nothing
+    // here can leak into one. Per-turn pre-activation still diverges the
+    // tools block when the not-yet-typed message implies new tools — the
+    // warm-up then simply bought nothing for that one turn.
+    function buildWarmupBody() {
+        if (tieredToolsEnabled()) {
+            _activeToolNames = computeTurnToolCarry().active;
+        } else if (!_activeToolNames) {
+            resetActiveTools();
+        }
+        _xmlPreambleSnapshot = null;
+        _xmlSnapshotToolNames = null;
+        _nativeToolsSnapshot = null;
+        _nativeSnapshotNames = null;
+        const body = buildRequestBody(false);
+        body.max_tokens = 1;
+        // Never think and never call a tool: the one generated token is
+        // thrown away, only the prompt-side prefill matters. Neither knob
+        // changes the rendered PROMPT prefix (they steer the generation
+        // suffix and sampling only) — same reasoning as generateFollowUps.
+        body.reasoning_effort = applyEffortFallback('none', body.model);
+        body.chat_template_kwargs = noThinkTemplateKwargs();
+        if (body.tools) body.tool_choice = 'none';
+        return body;
+    }
+
+    async function warmPrefix() {
+        if (isProcessing || _followUpCtrl) return; // never compete for the slot
+        // On the default "auto" setting nothing is pinned, but the backend's
+        // answer to /v1/models still says there is a model to warm.
+        if (!getEffectiveModelId()) return;
+        try { _warmCtrl?.abort(); } catch { /* previous warm-up already gone */ }
+        const ctrl = new AbortController();
+        _warmCtrl = ctrl;
+        // A cold prefill of a big context legitimately takes a while — give
+        // it room. A real turn ABORTS this fetch instead of queueing behind
+        // it (see sendStream); the backend keeps the KV computed so far, so
+        // an aborted warm-up still shortened the turn's own prefill.
+        const timer = setTimeout(() => { try { ctrl.abort(); } catch { /* done */ } }, 90000);
         try {
-            await fetch(`${getApiBase()}/v1/chat/completions`, {
+            const t0 = Date.now();
+            const res = await fetch(`${getApiBase()}/v1/chat/completions`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', ...getExtraHeaders() },
-                body: JSON.stringify({
-                    model: getModelId(),
-                    messages: [{ role: 'user', content: 'hi' }],
-                    max_tokens: 1,
-                    stream: false
-                }),
-                signal: AbortSignal.timeout(30000)
+                body: JSON.stringify(buildWarmupBody()),
+                signal: ctrl.signal,
             });
-        } catch { /* best effort — model may not be available yet */ }
+            // Say what the warm-up actually bought, from the engine's own
+            // numbers: prompt_n is what it had to prefill fresh, cache_n what
+            // the KV cache already held. Consistently high prompt_n here (or
+            // in the next turn's TTFT tooltip) means the prefix is being
+            // invalidated between requests — the thing to investigate, since
+            // a working warm-up should be a near-total cache hit.
+            const data = await res.json().catch(() => null);
+            const t = data?.timings;
+            const fresh = t?.prompt_n ?? data?.usage?.prompt_tokens;
+            console.info(`[warm] prefix warm-up: ${Date.now() - t0}ms`
+                + (fresh != null ? `, ${fresh} tokens prefilled` : '')
+                + (t?.cache_n > 0 ? `, ${t.cache_n} reused from cache` : ''));
+        } catch { /* best effort */ }
+        finally {
+            clearTimeout(timer);
+            if (_warmCtrl === ctrl) _warmCtrl = null;
+        }
+    }
+
+    // ── Post-turn idle work ─────────────────────────────────────────────────
+    // Runs shortly after every turn ends: fold the history if the context is
+    // near-full — moving the "compressing…" stall OFF the start of the
+    // operator's next turn — then re-prefill the resulting prompt while the
+    // backend sits idle. Deferred and rescheduled so it never competes with
+    // a live turn or the follow-up call (whose replayed old prefix must
+    // reach the backend BEFORE the new base prompt, or the single slot
+    // thrashes between the two).
+    let _idleWorkTimer = null;
+    function scheduleIdleWork(delayMs = 1500) {
+        if (_idleWorkTimer) clearTimeout(_idleWorkTimer);
+        _idleWorkTimer = setTimeout(runIdleWork, delayMs);
+    }
+    function cancelIdleWork() {
+        if (_idleWorkTimer) { clearTimeout(_idleWorkTimer); _idleWorkTimer = null; }
+    }
+    async function runIdleWork() {
+        _idleWorkTimer = null;
+        if (isProcessing) return; // the live turn reschedules on ITS completion
+        if (_followUpCtrl) { scheduleIdleWork(2000); return; }
+        try { await maybeAutoCompress(null); } catch { /* keep the full history */ }
+        if (isProcessing || _followUpCtrl) { scheduleIdleWork(2000); return; }
+        warmPrefix();
+    }
+
+    // Every way a turn ends funnels through here, so the post-turn idle work
+    // (background compression + prefix warm-up) is always scheduled.
+    function endTurn() {
+        isProcessing = false;
+        scheduleIdleWork();
+    }
+
+    // Preload the configured model into VRAM AND prefill the first turn's
+    // prompt prefix. The backend loads models on first request; sending the
+    // real system prompt (instead of the old one-word ping) means the first
+    // message pays neither the model load nor the static-prefix prefill.
+    // The init fetches (platform context, memory, skills) may still be in
+    // flight on the first shot, which diverges the prefix early — the
+    // delayed second warm-up re-prefills with the completed prefix and only
+    // pays the divergence.
+    async function preloadModel() {
+        await warmPrefix();
+        scheduleIdleWork(8000);
     }
 
     // Keep the model loaded in VRAM between messages.  The backend may unload
     // idle models after a timeout, which causes a multi-second reload delay
     // on the next request.  A minimal inference request (not just /v1/models)
-    // resets the model's TTL so the backend keeps it loaded.
+    // resets the model's TTL so the backend keeps it loaded — and since the
+    // ping replays the conversation's own prefix, it keeps (or restores) the
+    // prefill cache instead of evicting it.
     //
     // The pinger pauses after ~10 minutes without operator activity (typing,
     // sending, tab becoming visible) — an app left open overnight shouldn't
-    // fire a 1-token request every minute forever. Activity resumes it and
+    // fire a request every minute forever. Activity resumes it and
     // immediately re-warms the model.
     let _keepAliveTimer = null;
     let _lastUserActivity = Date.now();
     const KEEPALIVE_IDLE_MS = 10 * 60 * 1000;
-
-    async function _keepAlivePing() {
-        try {
-            await fetch(`${getApiBase()}/v1/chat/completions`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', ...getExtraHeaders() },
-                body: JSON.stringify({
-                    model: getModelId(),
-                    messages: [{ role: 'user', content: '.' }],
-                    max_tokens: 1,
-                    stream: false
-                }),
-                signal: AbortSignal.timeout(10000)
-            });
-        } catch { /* best effort */ }
-    }
 
     function startKeepAlive() {
         stopKeepAlive();
         _keepAliveTimer = setInterval(() => {
             if (isProcessing) return; // don't interfere with active requests
             if (Date.now() - _lastUserActivity > KEEPALIVE_IDLE_MS) return; // paused while idle
-            _keepAlivePing();
+            warmPrefix();
         }, 60000); // every 60 seconds
     }
 
@@ -3313,203 +4503,19 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
     function noteUserActivity() {
         const wasIdle = Date.now() - _lastUserActivity > KEEPALIVE_IDLE_MS;
         _lastUserActivity = Date.now();
-        if (wasIdle && _keepAliveTimer && !isProcessing) _keepAlivePing();
+        if (wasIdle && _keepAliveTimer && !isProcessing) warmPrefix();
     }
 
+    // Non-streaming entry, collapsed to a thin wrapper over the streaming
+    // loop. The ~195-line twin it replaces had already drifted behind:
+    // no retry policy (streamSingleRequestWithRetry), no identical-rewrite
+    // short-circuit, no truncated-round recovery, no anti-bounce notice, no
+    // XML replay mode — every fix landed in one loop and silently not the
+    // other. sendStream already serves non-streaming backends too (it parses
+    // a single JSON completion when the backend ignores stream:true), so the
+    // wrapper loses nothing.
     async function sendMessage(userMessage, imageBase64 = null) {
-        if (isProcessing) throw new Error('A request is already in progress. Please wait and try again.');
-        isProcessing = true;
-        newTurnAbort();
-        _turnToolEvents = []; // fresh evidence trail for this turn
-        noteUserActivity(); // a new turn is operator activity — resume keep-alive
-        // A new turn supersedes any pending follow-up suggestion generation.
-        cancelFollowUps();
-        // New turn: rebuild the advertised toolset — core set plus tools the
-        // model actually called in the last couple of turns (carry-over with decay).
-        if (tieredToolsEnabled()) beginTurnActiveTools();
-        // New turn: re-snapshot the XML tool preamble for prefix stability.
-        newPromptTurn();
-        // Refresh memory context if stale
-        if (Date.now() - _memoryLastFetch > MEMORY_REFRESH_MS) refreshMemoryContext();
-
-        const msgText = userMessage || '';
-        // Rank memory relevance for this turn (fast, hard 1.5s cap; falls back
-        // to full injection on any failure — see prepareTurnMemory).
-        await prepareTurnMemory(msgText);
-
-        let content;
-        if (imageBase64) {
-            content = [
-                { type: 'text', text: msgText || 'What do you see in this image? Provide a detailed analysis.' },
-                { type: 'image_url', image_url: { url: imageBase64 } }
-            ];
-        } else {
-            content = msgText;
-        }
-
-        conversationHistory.push({ role: 'user', content });
-
-        trimHistory();
-
-        // Hoisted so the catch below can commit already-executed tool work
-        // (calls + results) to history when a later LLM round fails hard.
-        const agentMessages = [];
-
-        try {
-            let reply;
-
-            // --- In-app tool layer ---
-            // Native function calling drives the tool loop directly.
-            const useNativeTools = settings.internetAccess;
-            if (useNativeTools && !imageBase64) {
-                await maybeAutoCompress(null);
-                let round = 0;
-                let consecutiveErrors = 0;       // track repeated failures
-                let toolsUsedThisSession = [];   // track which tools have been called
-                const effortProfile = EFFORT_PROFILES[getEffort()] || EFFORT_PROFILES.medium;
-                const roundCap = toolRoundCap(effortProfile);
-                const repeatCache = new Map();   // per-turn guard for identical web lookups
-
-                while (round < roundCap) {
-                    round++;
-                    if (turnAborted()) break;
-                    const body = buildRequestBody(false, agentMessages);
-                    const res = await postChatCompletion(body, 120000);
-                    if (!res.ok) throw createApiError(res.status, res._text || await safeResponseText(res));
-                    const data = await res.json();
-                    const msg = data.choices?.[0]?.message;
-                    // Check for structured tool_calls OR XML tool calls anywhere
-                    let detectedToolCalls = msg?.tool_calls?.filter(tc => tc.function?.name) || [];
-                    if (detectedToolCalls.length === 0) {
-                        const allText = (msg?.reasoning_content || '') + '\n' + (msg?.content || '');
-                        if (allText.includes('<tool_call>')) {
-                            detectedToolCalls = parseXmlToolCalls(allText);
-                        }
-                    }
-                    if (detectedToolCalls.length > 0) {
-                        pushAssistantRound(agentMessages,
-                            { role: 'assistant', content: msg.content || null, tool_calls: detectedToolCalls },
-                            msg?.reasoning_content || msg?.reasoning || '');
-                        toolsUsedThisSession.push(...detectedToolCalls.map(tc => tc.function.name));
-                        const toolResults = await executeToolCallsGuarded(detectedToolCalls, null, repeatCache);
-                        agentMessages.push(...toolResults);
-
-                        // Self-correction: hint the model about errors
-                        const errors = toolResults.filter(r => {
-                            try { return JSON.parse(r.content)?.error; } catch { return false; }
-                        });
-                        if (errors.length > 0) {
-                            consecutiveErrors++;
-                            const errorSummary = errors.map(r => {
-                                try { return JSON.parse(r.content).error; } catch { return r.content; }
-                            }).join('; ');
-
-                            if (consecutiveErrors >= 3 && round < roundCap) {
-                                agentMessages.push({
-                                    role: 'user',
-                                    content: `[System: ${consecutiveErrors} consecutive tool errors. STOP retrying the same approach. Either use a completely different tool/strategy or provide the best answer you can with the information you already have. Errors: ${errorSummary}]`
-                                });
-                            } else if (round < roundCap) {
-                                agentMessages.push({
-                                    role: 'user',
-                                    content: `[System: ${errors.length} tool call(s) returned errors: ${errorSummary}. Analyze the errors and either retry with corrected parameters or provide a response without that tool.]`
-                                });
-                            }
-                        } else {
-                            consecutiveErrors = 0;
-
-                            // Interleaved thinking: at medium/max effort, prompt the model
-                            // to reflect on tool results before its next action.
-                            // This mimics Opus 4.6's interleaved thinking where the model
-                            // plans between tool calls for better multi-step reasoning.
-                            if (shouldInjectInterleavedNudge(effortProfile, round)) {
-                                pushInterleavedNudge(agentMessages,
-                                    detectedToolCalls.map(tc => tc.function.name).join(', '));
-                            }
-                        }
-                        // Budget guard: one round left — tell the model to land the
-                        // answer instead of running into the hard cap (which would
-                        // cost an extra forced-final request).
-                        if (round === roundCap - 1) {
-                            agentMessages.push({
-                                role: 'user',
-                                content: `[System: Tool budget nearly exhausted (round ${round} of ${roundCap} at this effort level). Give your final answer next — at most ONE more essential tool call.]`
-                            });
-                        }
-                        continue;
-                    }
-                    {
-                        // Split off a bare pre-opened think block (no '<think>'
-                        // opener, closing '</think>' only) before it lands in
-                        // the visible reply — same shape the stream scanner
-                        // reclassifies via implicitThinkClose.
-                        const implicit = extractImplicitThink(msg?.content || '');
-                        const scratch = [msg?.reasoning_content || msg?.reasoning || '', implicit.reasoning]
-                            .filter(s => s && s.trim()).join('\n');
-                        reply = salvageCodeFromThinking(implicit.text, scratch)
-                            || 'No response generated.';
-                    }
-                    break;
-                }
-                if (!reply) {
-                    // Provide a nudge message and try one more time for a final answer
-                    agentMessages.push({
-                        role: 'user',
-                        content: `[System: You have used ${round} tool rounds. Please provide your final answer now based on all the information gathered so far. Do NOT make any more tool calls.]`
-                    });
-                    const body = buildRequestBody(false, agentMessages);
-                    try {
-                        const res = await postChatCompletion(body, 60000);
-                        if (res.ok) {
-                            const data = await res.json();
-                            reply = data.choices?.[0]?.message?.content || 'Max tool rounds reached — no final answer generated.';
-                        } else {
-                            reply = 'Max tool rounds reached.';
-                        }
-                    } catch {
-                        reply = 'Max tool rounds reached.';
-                    }
-                }
-                if (agentMessages.length > 0) conversationHistory.push(...persistableAgentMessages(agentMessages));
-                conversationHistory.push({ role: 'assistant', content: reply });
-                isProcessing = false;
-                return reply;
-            }
-            // Standard OpenAI-compatible completion (tool layer off or an
-            // image is attached): send the chat and render the reply.
-            const res = await postChatCompletion(buildRequestBody(false), 120000);
-            if (!res.ok) throw createApiError(res.status, res._text || await safeResponseText(res));
-            const data = await res.json();
-            const msgOut = data.choices?.[0]?.message || {};
-            const implicitOut = extractImplicitThink(msgOut.content || '');
-            reply = salvageCodeFromThinking(
-                stripToolBlocks(stripControlTokens(implicitOut.text)).trim(),
-                [msgOut.reasoning_content || msgOut.reasoning || '', implicitOut.reasoning]
-                    .filter(s => s && s.trim()).join('\n')
-            ) || 'No response generated.';
-            conversationHistory.push({ role: 'assistant', content: reply });
-            isProcessing = false;
-            return reply;
-        } catch (err) {
-            isProcessing = false;
-            if (turnAborted()) {
-                // Operator pressed Stop — keep the user turn, don't surface an error.
-                if (conversationHistory[conversationHistory.length - 1]?.role === 'user') {
-                    conversationHistory.push({ role: 'assistant', content: '_(abgebrochen)_' });
-                }
-                return '';
-            }
-            // Same recovery as sendStream: executed tool work survives the
-            // failure; only a turn with no tool work rolls the user turn back.
-            const persistable = persistableAgentMessages(agentMessages);
-            if (persistable.length > 0) {
-                conversationHistory.push(...persistable);
-                conversationHistory.push({ role: 'assistant', content: '_(Fehler — der Turn brach ab, die bereits ausgeführten Tool-Schritte wurden behalten.)_' });
-            } else {
-                conversationHistory.pop();
-            }
-            throw err;
-        }
+        return sendStream(userMessage, imageBase64, null, null);
     }
 
     // Status callback types:
@@ -3525,13 +4531,19 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
     async function sendStream(userMessage, imageBase64 = null, onChunk, onStatus) {
         if (isProcessing) throw new Error('A request is already in progress. Please wait and try again.');
         isProcessing = true;
+        cancelIdleWork(); // the live turn owns the backend now
+        // Abort an in-flight prefix warm-up rather than queueing behind it —
+        // the KV it prefilled so far stays in the slot and shortens this
+        // turn's own prompt processing.
+        try { _warmCtrl?.abort(); } catch { /* no warm-up in flight */ }
+        beginLiveTurn(); // the context meter follows this turn as it grows
         newTurnAbort();
         _turnToolEvents = []; // fresh evidence trail for this turn
         noteUserActivity(); // a new turn is operator activity — resume keep-alive
         // A new turn supersedes any pending follow-up suggestion generation.
         cancelFollowUps();
-        // New turn: rebuild the advertised toolset — core set plus tools the
-        // model actually called in the last couple of turns (carry-over with decay).
+        // New turn: rebuild the advertised toolset — core set plus every tool
+        // the model called this session (sticky carry, budget-bounded).
         if (tieredToolsEnabled()) beginTurnActiveTools();
         // New turn: re-snapshot the XML tool preamble for prefix stability.
         newPromptTurn();
@@ -3541,9 +4553,40 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
         const emitStatus = (status) => { if (onStatus) onStatus(status); };
 
         const msgText = userMessage || '';
-        // Rank memory relevance for this turn (fast, hard 1.5s cap; falls back
-        // to full injection on any failure — see prepareTurnMemory).
-        await prepareTurnMemory(msgText);
+        // Attach tool schemas the user's message already implies (the same
+        // category index tool_search uses, run pre-hoc) BEFORE the turn-start
+        // snapshot freezes body.tools — a first-touch task then starts working
+        // instead of spending its whole first round on discovery.
+        //
+        // …except on a LONG conversation. Pre-activated tools land in
+        // body.tools, which the chat template renders into the FRONT of the
+        // prompt — so any message that implied a tool voided the entire KV
+        // prefix and paid a full re-prefill (10-30k tokens, many seconds)
+        // before the first token, every time. Past PREACTIVATE_FREEZE_TOKENS
+        // the snapshots are frozen FIRST: implied tools ride the trailing
+        // late-tools message this turn and join body.tools at the next turn
+        // boundary once used, and the prefix stays byte-stable. Short
+        // conversations keep the old order — re-prefill is cheap there and
+        // native schemas are the more reliable advertisement.
+        if (tieredToolsEnabled() && settings.internetAccess
+            && currentContextTokens() > PREACTIVATE_FREEZE_TOKENS) {
+            freezeToolSnapshots();
+        }
+        if (tieredToolsEnabled()) preactivateToolsFor(msgText);
+        // Rank memory relevance concurrently with everything up to the first
+        // request build — above all auto-compression, which can itself call
+        // the LLM. prepareTurnMemory only sets _turnMemoryContext (read at
+        // buildRequestBody time) and falls back to full injection on any
+        // failure, so awaiting it late changes nothing but the critical path
+        // (typ. 100-800ms, worst 1.5s, previously serial on every message).
+        const turnMemoryReady = prepareTurnMemory(msgText);
+
+        // A background idle-time compression may still be mid-summary. Its
+        // history swap must land BEFORE this turn's user message is pushed
+        // (the swap keeps only the messages it measured at split time), so
+        // wait it out — the same serial cost the old turn-start compression
+        // paid on every near-full turn, now paid only in this rare race.
+        if (_compressPromise) { try { await _compressPromise; } catch { /* keep the full history */ } }
 
         let content;
         if (imageBase64) {
@@ -3590,10 +4633,19 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             // 2. If model returns tool_calls → execute them → append results
             // 3. At medium/max effort, inject thinking prompt so model reflects between rounds
             // 4. When model returns a text response (no tool_calls) → done
-            if (useNativeTools && !imageBase64) {
+            //
+            // Image turns run the loop too: the old !imageBase64 gate silently
+            // dropped the entire tool layer for any turn with a photo — the
+            // model was still ADVERTISED the tools (buildRequestBody attaches
+            // body.tools regardless), then every call it made was stripped,
+            // so "here's a screenshot — fix the file" got prose and silent
+            // inaction. OpenAI-format image parts coexist with tools, and the
+            // standard path had been sending both all along.
+            if (useNativeTools) {
                 // Compress the conversation first when the context window is
                 // nearly full — otherwise this turn may not fit at all.
                 await maybeAutoCompress(emitStatus);
+                await turnMemoryReady;
                 emitStatus({ phase: 'connecting' });
 
                 let round = 0;
@@ -3625,6 +4677,18 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                 let _turnRateTokens = 0;
                 let _rounds = 0;
                 let _roundsWithUsage = 0;
+                // Round 1's engine timings, kept separately from the turn
+                // sums: its prompt_ms/prompt_n/cache_n ARE the turn's TTFT —
+                // what the operator waited for before the first token — and
+                // cache_n is the direct verdict on whether the prompt prefix
+                // survived since the previous request (or the idle warm-up).
+                let _firstRoundTimings = null;
+                // Whether the round that produced the FINAL text ran into the
+                // output ceiling. Overwritten per round (not accumulated) for
+                // the same reason finalThinking is: an earlier round that was
+                // cut mid-tool-call is handled by its own nudge and does not
+                // describe the answer the operator is looking at.
+                let _lastRoundTruncated = false;
                 // The engine's own measurement, summed over the rounds that
                 // reported it. predicted_ms is time llama.cpp spent decoding —
                 // it excludes prompt processing, queueing, the network and this
@@ -3713,19 +4777,48 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                 // the model has already been told not to re-emit.
                 const _fullWritePaths = new Set();
                 const _writeNudged = new Set();
+                // One honesty-correction round per turn (unbacked action claims).
+                let _claimNudged = false;
+                // One re-delivery demand per turn (dropped-deliverable guard):
+                // asking twice is how identical answers pile up.
+                let _redeliverNudged = false;
+                // AUTO-DEBUG: files written/edited since their last
+                // syntax check, and how many fix rounds the gate has spent.
+                const _dirtyPaths = new Set();
+                let _debugRounds = 0;
+                // Files whose LAST check failed. A model that answers "Done."
+                // to the error report is asked once more at the gate below, and
+                // what is still broken after that goes into the stats, so the
+                // reader is told.
+                const _brokenFiles = new Set();
+                const noteBroken = (report) => {
+                    for (const r of (report && report.results) || []) {
+                        if (!r || !r.path) continue;
+                        if (r.ok === false) _brokenFiles.add(r.path); else _brokenFiles.delete(r.path);
+                    }
+                };
 
                 while (round < roundCap) {
                     round++;
                     if (turnAborted()) break;
+                    // Fold everything the previous rounds appended into the
+                    // live context reading before this one starts generating —
+                    // its tool results are in the prompt now, not at turn end.
+                    noteLivePending(agentMessages);
                     const body = buildRequestBody(true, agentMessages);
 
                     // Retried on transient failures so completed tool rounds
-                    // aren't thrown away by one backend hiccup.
-                    const result = await streamSingleRequestWithRetry(body, onChunk, emitStatus);
+                    // aren't thrown away by one backend hiccup. The rebuild
+                    // hook lets an unrecoverable context overflow compress
+                    // the history and re-issue this round instead of dying.
+                    const result = await streamSingleRequestWithRetry(body, onChunk, emitStatus,
+                        () => buildRequestBody(true, agentMessages));
+                    noteLivePromptTokens(result.usageData?.prompt_tokens);
 
                     if (!_firstTokenTime && result.firstTokenTime) _firstTokenTime = result.firstTokenTime;
                     _tokenCount += result.tokenCount;
                     _rounds++;
+                    if (_rounds === 1) _firstRoundTimings = result.timings || null;
                     _turnGenMs += result.genMs || 0;
                     _turnEstimatedTokens += result.estimatedTokens || 0;
                     noteTimings(result.timings);
@@ -3742,6 +4835,7 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                             _roundsWithUsage++;
                         }
                     }
+                    _lastRoundTruncated = !!result.truncated;
                     // Overwrite (not accumulate) every round: salvage may only
                     // pull code from the SAME round that produced the final
                     // text — an earlier round's scratchpad likely describes
@@ -3756,13 +4850,19 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                         const fenceOutcome = await applyFileFences(result, emitStatus, _fileProgress, round, announceToolCalls);
                         if (fenceOutcome.wrote) wroteFilesViaTool = true;
                         fenceFailures = fenceOutcome.failed;
-                        (fenceOutcome.wrotePaths || []).forEach(p => _fullWritePaths.add(p));
+                        (fenceOutcome.wrotePaths || []).forEach(p => { _fullWritePaths.add(p); _dirtyPaths.add(p); });
                         if (turnAborted()) break;
                     }
 
                     if (result.finishReason === 'tool_calls' && result.toolCalls.length > 0) {
                         if (result.toolCalls.some(tc => FILE_WRITE_ARG[tc.function?.name])) wroteFilesViaTool = true;
                         announceToolCalls(result.toolCalls);
+
+                        // Checked BEFORE this round's calls run, so the round
+                        // carrying the tool_search itself gets one grace round
+                        // for the XML fallback; see promoteLateToolsIfUnused
+                        // for the observed echo-loop failure this breaks.
+                        const promotedTools = promoteLateToolsIfUnused(result.toolCalls);
 
                         // Llama Instruct under the XML preamble wants its
                         // assistant turn replayed with the original
@@ -3784,7 +4884,9 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                             pushAssistantRound(agentMessages, {
                                 role: 'assistant',
                                 content: result.text || null,
-                                tool_calls: result.toolCalls
+                                // Replayed through the strict backend contract —
+                                // see sanitizeToolCallsForReplay.
+                                tool_calls: sanitizeToolCallsForReplay(result.toolCalls)
                             }, result.reasoningText);
                         }
 
@@ -3837,10 +4939,13 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                             if (tc.function.name === 'file_edit') {
                                 // Mirror the server-side edit on our reconstruction —
                                 // only possible when we already track this file.
+                                _dirtyPaths.add(fp);
                                 if (typeof _fileProgress[fp] !== 'string') continue;
+                                // Placed by the server with another indentation: our copy cannot follow.
+                                if (!_fileProgress[fp].includes(args.old_string)) { delete _fileProgress[fp]; _fullWritePaths.add(fp); continue; }
                                 _fileProgress[fp] = args.replace_all
                                     ? _fileProgress[fp].split(args.old_string).join(args.new_string)
-                                    : _fileProgress[fp].replace(args.old_string, args.new_string);
+                                    : _fileProgress[fp].replace(args.old_string, () => args.new_string);
                                 _fullWritePaths.add(fp);
                             } else {
                                 _fileProgress[fp] = (args.append === true && typeof _fileProgress[fp] === 'string')
@@ -3848,7 +4953,7 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                                     : args[field];
                                 // append:true is a continuation chunk — the file is
                                 // only "fully delivered" on a non-append write.
-                                if (args.append !== true) _fullWritePaths.add(fp);
+                                if (args.append !== true) { _fullWritePaths.add(fp); _dirtyPaths.add(fp); }
                             }
                             emitStatus({ phase: 'file_stream', name: tc.function.name, path: fp, content: _fileProgress[fp] });
                         }
@@ -3858,6 +4963,11 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                         } else {
                             agentMessages.push(...toolResults);
                         }
+                        // Tool output is often the biggest thing a turn adds
+                        // (a read file, a search result). Count it the moment
+                        // it lands rather than when the next round starts, so
+                        // the meter moves while the tools are still running.
+                        noteLivePending(agentMessages);
 
                         // A failed streaming-file-block write is invisible to
                         // the model (it happened outside its tool calls) —
@@ -3867,6 +4977,16 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                             agentMessages.push({
                                 role: 'user',
                                 content: `[System: streaming file block(s) could NOT be saved — ${fenceFailures.map(f => `${f.path}: ${f.error}`).join('; ')}. The code stayed in your reply text only. Recover with write_file (chunked) to a valid path, or continue without the file.]`
+                            });
+                        }
+
+                        // The model just spent a round NOT calling the tools it
+                        // loaded — tell it its situation changed: from the next
+                        // request they are ordinary structured functions.
+                        if (promotedTools.length) {
+                            agentMessages.push({
+                                role: 'user',
+                                content: `[System: the tools loaded via tool_search this turn (${promotedTools.join(', ')}) are NOW in your structured function list — from the next step on, call them directly like any other function. Do NOT emit placeholder or no-op commands.]`
                             });
                         }
 
@@ -3932,6 +5052,37 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                             });
                         }
 
+                        // AUTO-DEBUG: parse-check what this round wrote
+                        // or edited, right away — a broken file gets fixed while
+                        // the model is still in the loop, not after delivery.
+                        let _roundNeedsFix = false;
+                        if (autoDebugEnabled() && _dirtyPaths.size) {
+                            const report = await runAutoDebug([..._dirtyPaths], emitStatus);
+                            _dirtyPaths.clear();
+                            noteBroken(report);
+                            if (report && !report.ok) {
+                                _roundNeedsFix = true;
+                                agentMessages.push({ role: 'user', content: autoDebugMessage(report) });
+                            }
+                        }
+
+                        // Bookkeeping short-circuit: this round's text is the
+                        // deliverable and its only calls were fire-and-forget
+                        // bookkeeping (memory_store & co, see BOOKKEEPING_TOOLS).
+                        // Without this, the dropped-deliverable guard below
+                        // cleared the answer and demanded a re-delivery — and a
+                        // model that habitually appends a memory save to its
+                        // answer re-delivered AND re-saved, looping the full
+                        // reply out up to three times.
+                        // The answer stands; the tool results are
+                        // already in the transcript; finish the turn with it.
+                        if (!_roundNeedsFix && !fenceFailures.length && !result.truncated
+                            && result.text && result.text.trim().length > 200
+                            && result.toolCalls.every(tc => BOOKKEEPING_TOOLS.has(tc.function?.name))) {
+                            finalText = result.text;
+                            break;
+                        }
+
                         // Budget guard: one round left — tell the model to land the
                         // answer instead of running into the hard cap (which would
                         // cost an extra forced-final request).
@@ -3942,10 +5093,72 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                             });
                         }
 
+                        // Dropped-deliverable guard: text streamed BEFORE a
+                        // tool call is cleared from the bubble below — only the
+                        // LAST round's text is ever shown. A model that writes
+                        // the answer and then appends a tool call (memory save,
+                        // task update) therefore has its answer silently
+                        // discarded, and the regeneration — seeing the answer
+                        // already in its own context — wraps up loose ends
+                        // instead of repeating it ("showed the prompt, then
+                        // changed subject"). Say it while it is recent.
+                        if (result.text && result.text.trim().length > 200) {
+                            if (_redeliverNudged) {
+                                // Already demanded a re-delivery once this turn.
+                                // Demanding it again is how three identical
+                                // answers ended up in one turn — accept this
+                                // round's text as the final answer instead.
+                                finalText = result.text;
+                                break;
+                            }
+                            _redeliverNudged = true;
+                            agentMessages.push({
+                                role: 'user',
+                                content: `[System: the answer text you wrote before that tool call is NOT visible to the user — it was cleared, and only your NEXT message will be shown. Deliver the complete final answer again, including that content (updated with the tool results if relevant). Do not summarize the turn, do not switch topics, and do NOT append further tool calls after the answer.]`
+                            });
+                        }
+
                         // Clear streamed content for the next round
                         if (onChunk) onChunk('', '');
                         if (turnAborted()) break;
                         continue;
+                    }
+
+                    // AUTO-DEBUG gate: the reply is about to be delivered
+                    // but files written this turn — fences included, they landed
+                    // just above — have not been parse-checked since their last
+                    // write. Check now; on errors the model gets a fix round (at
+                    // most two per turn) instead of shipping code that does not
+                    // parse.
+                    if (autoDebugEnabled() && (_dirtyPaths.size || _brokenFiles.size) && _debugRounds < 2 && round < roundCap && !turnAborted()) {
+                        const report = await runAutoDebug([...new Set([..._dirtyPaths, ..._brokenFiles])], emitStatus);
+                        _dirtyPaths.clear();
+                        noteBroken(report);
+                        if (report && !report.ok) {
+                            _debugRounds++;
+                            agentMessages.push({ role: 'assistant', content: result.text });
+                            agentMessages.push({ role: 'user', content: autoDebugMessage(report) });
+                            if (onChunk) onChunk('', '');
+                            continue;
+                        }
+                    }
+
+                    // Honesty gate: a final answer claiming an action no tool
+                    // performed this turn gets ONE correction round — either
+                    // actually make the call, or rewrite the claim. Costs an
+                    // extra request only when a mismatch is caught.
+                    if (!_claimNudged && round < roundCap && !turnAborted()) {
+                        const unbacked = findUnbackedActionClaims(result.text, _turnToolEvents);
+                        if (unbacked.length) {
+                            _claimNudged = true;
+                            agentMessages.push({ role: 'assistant', content: result.text });
+                            agentMessages.push({
+                                role: 'user',
+                                content: `[System: your reply claims ${unbacked.map(u => u.label).join('; ')}, but no successful ${[...new Set(unbacked.flatMap(u => u.tools))].join('/')} call ran this turn — the user would be told something that did not happen. Either ACTUALLY perform the action now with the proper tool (load it via tool_search if needed) and then confirm, or rewrite your answer to state plainly that the action was NOT performed.]`
+                            });
+                            if (onChunk) onChunk('', '');
+                            continue;
+                        }
                     }
 
                     finalText = result.text;
@@ -3962,27 +5175,59 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                     _lastStats = buildStats(_streamStart, _firstTokenTime, _tokenCount, _lastUsage, _baselineUsage,
                         { completionTokens: _turnCompletionTokens, genMs: _turnGenMs,
                           estimatedTokens: _turnEstimatedTokens, rateTokens: _turnRateTokens,
-                          timings: turnTimings(),
+                          timings: turnTimings(), firstRound: _firstRoundTimings,
                           complete: _rounds > 0 && _roundsWithUsage === _rounds });
                     emitStatus({ phase: 'aborted', stats: _lastStats });
                     if (agentMessages.length > 0) conversationHistory.push(...persistableAgentMessages(agentMessages));
-                    conversationHistory.push({ role: 'assistant', content: (reply || '').trim() || '_(abgebrochen)_' });
-                    isProcessing = false;
+                    conversationHistory.push({ role: 'assistant', content: (reply || '').trim() || '_(stopped)_' });
+                    endTurn();
                     return reply;
                 }
 
-                // If max rounds reached without a final answer, force one more attempt
-                if (!finalText && round >= roundCap) {
+                // No final answer — force one more, tool-less attempt.
+                //
+                // This gate used to ALSO require `round >= roundCap`, which
+                // left the most common empty turn uncovered:
+                // a round that makes no tool call and produces no text (its
+                // whole budget went to reasoning — see clampMaxTokens, which
+                // floors max_tokens once the context has eaten the window)
+                // breaks out of the loop at round 2 of 15 and never matched
+                // the condition. The turn skipped the rescue, fell through to the
+                // standard path, rebuilt the SAME oversized prompt with the
+                // SAME clamped max_tokens and failed identically — two
+                // generations paid for, "No response received." shown. An empty
+                // answer is an empty answer whatever ended the loop; only what
+                // to tell the model differs.
+                const _outOfRoom = !finalText && _lastRoundTruncated;
+                if (!finalText && !turnAborted()) {
                     agentMessages.push({
                         role: 'user',
-                        content: `[System: You have used ${round} tool rounds. Please provide your final answer now based on all the information gathered. Do NOT make any more tool calls.]`
+                        content: _outOfRoom
+                            ? `[System: your last round ran into the output token limit while still reasoning and produced NO answer text at all. There is very little room left in this context — do NOT think further. Write the final answer NOW, directly and briefly, from what you already have. No tool calls.]`
+                            : `[System: You have used ${round} tool rounds. Please provide your final answer now based on all the information gathered. Do NOT make any more tool calls.]`
                     });
+                    noteLivePending(agentMessages);
                     const body = buildRequestBody(true, agentMessages);
+                    // Asking for the same thing gets the same answer. When the
+                    // previous round died INSIDE the scratchpad, the one lever
+                    // that changes the outcome is spending this (small) budget
+                    // on the answer rather than on more thinking.
+                    if (_outOfRoom) forceNoThinking(body);
                     try {
-                        const result = await streamSingleRequestWithRetry(body, onChunk, emitStatus);
+                        // The rebuild hook re-derives the body from scratch on a
+                        // context-overflow recovery, so it has to re-apply the
+                        // lever too — otherwise the one retry that mattered
+                        // silently gets its thinking back.
+                        const result = await streamSingleRequestWithRetry(body, onChunk, emitStatus,
+                            () => {
+                                const rebuilt = buildRequestBody(true, agentMessages);
+                                return _outOfRoom ? forceNoThinking(rebuilt) : rebuilt;
+                            });
+                        noteLivePromptTokens(result.usageData?.prompt_tokens);
                         if (result.firstTokenTime) _firstTokenTime = _firstTokenTime || result.firstTokenTime;
                         _tokenCount += result.tokenCount;
                         _rounds++;
+                        if (_rounds === 1) _firstRoundTimings = result.timings || null;
                         _turnGenMs += result.genMs || 0;
                         _turnEstimatedTokens += result.estimatedTokens || 0;
                         noteTimings(result.timings);
@@ -4005,14 +5250,20 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                         }
                         finalText = result.text;
                         finalThinking = result.thinkText || result.reasoningText || '';
+                        _lastRoundTruncated = !!result.truncated;
                     } catch { /* fall through with empty */ }
                 }
 
                 // Same file-write gate as the standard path: code delivered to
                 // disk by a tool must not be re-pasted from the scratchpad.
-                const reply = wroteFilesViaTool
+                let reply = wroteFilesViaTool
                     ? deduplicateResponse(finalText)
                     : salvageCodeFromThinking(deduplicateResponse(finalText), finalThinking);
+                // Still nothing visible, even after the forced final: hand over
+                // the reasoning the model DID produce instead of resolving
+                // empty (see salvageAnswerFromThinking) — minus any draft a
+                // write already put on disk.
+                reply = salvageAnswerFromThinking(reply, finalThinking, wroteFilesViaTool);
 
                 // If native agent loop produced a response, return it
                 if (reply) {
@@ -4020,42 +5271,105 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                     _lastStats = buildStats(_streamStart, _firstTokenTime, _tokenCount, _lastUsage, _baselineUsage,
                         { completionTokens: _turnCompletionTokens, genMs: _turnGenMs,
                           estimatedTokens: _turnEstimatedTokens, rateTokens: _turnRateTokens,
-                          timings: turnTimings(),
+                          timings: turnTimings(), firstRound: _firstRoundTimings,
+                          truncated: _lastRoundTruncated,
                           complete: _rounds > 0 && _roundsWithUsage === _rounds });
+                    if (_brokenFiles.size) _lastStats.brokenFiles = [..._brokenFiles];
                     emitStatus({ phase: 'done', stats: _lastStats });
 
                     if (agentMessages.length > 0) {
                         conversationHistory.push(...persistableAgentMessages(agentMessages));
                     }
                     conversationHistory.push({ role: 'assistant', content: reply });
-                    isProcessing = false;
+                    endTurn();
                     return reply;
                 }
 
                 // Native agent loop returned empty — fall through to the
-                // standard streaming path below as a last resort.
+                // standard streaming path below as a last resort. The turn's
+                // executed tool work goes with us: committed to history NOW
+                // (a re-answer must not erase the record that files were
+                // written / pages fetched) and included in the fallback
+                // request, so the model re-answers INFORMED by its own tool
+                // results instead of blind to them.
                 console.debug('[Native] Empty response after', round, 'rounds, falling through to standard path');
+                if (agentMessages.length > 0) {
+                    conversationHistory.push(...persistableAgentMessages(agentMessages));
+                    agentMessages.length = 0;
+                }
             }
 
             // Standard streaming path (OpenAI-compatible), used when the
-            // in-app tool layer is off or an image is attached.
+            // in-app tool layer is off or the native loop came back empty.
+            await turnMemoryReady;
+            // Auto-compression used to run ONLY in the native branch above, so
+            // a session with INTERNET ACCESS off never compressed at all: the
+            // history grew unchecked until the prompt filled the window,
+            // clampMaxTokens floored max_tokens, and the reply had no room left
+            // to land in. Cheap when it declines (a token count and two length
+            // checks), and on the fall-through from an empty native loop it is
+            // exactly the right move — free room, then retry.
+            await maybeAutoCompress(emitStatus);
             emitStatus({ phase: 'connecting' });
 
             armWatchdog(120000, 'Model did not respond — connection timed out');
-            const res = await fetchWithRetry(`${getApiBase()}/v1/chat/completions`, {
+            let stdBody = buildRequestBody(true);
+            const postStd = () => fetchWithRetry(`${getApiBase()}/v1/chat/completions`, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
                     'Cache-Control': 'no-cache',
                     ...getExtraHeaders()
                 },
-                body: JSON.stringify(buildRequestBody(true)),
+                body: JSON.stringify(stdBody),
                 signal: withTurnSignal(streamCtrl.signal)
             });
+            let res = await postStd();
 
             if (!res.ok) {
-                clearWatchdog();
-                throw createApiError(res.status, await safeResponseText(res));
+                let errText = await safeResponseText(res);
+                // Same reasoning_effort recovery the agent-loop path has: a
+                // refused level is a 400 the generic retry never re-sends, so
+                // rewrite the field and post once more. (This path never had
+                // the recovery — the non-streaming twin carried its own copy,
+                // which hid the gap until the twin was collapsed into here.)
+                if (retryWithFallbackEffort(stdBody, res.status, errText)) {
+                    res = await postStd();
+                    if (!res.ok) errText = await safeResponseText(res);
+                }
+                // Same context-overflow recovery the agent loop has: fit the
+                // ask to the numbers the backend named, or compress the
+                // history and rebuild — an unhandled overflow here bricked
+                // every following turn of the conversation.
+                if (!res.ok) {
+                    const overflowAction = noteContextOverflow(stdBody, res.status, errText);
+                    if (overflowAction === 'retry') {
+                        res = await postStd();
+                        if (!res.ok) errText = await safeResponseText(res);
+                    } else if (overflowAction === 'compress' && await compressContext(emitStatus)) {
+                        stdBody = buildRequestBody(true);
+                        res = await postStd();
+                        if (!res.ok) errText = await safeResponseText(res);
+                    }
+                }
+                // Same unknown-model recovery the agent loop has: the saved id
+                // no longer names anything the backend serves, so adopt what it
+                // does serve and post once more. postStd re-reads stdBody, and
+                // the recovery rewrites its model field in place.
+                if (!res.ok) {
+                    const prevModel = getModelId();
+                    const adopted = await recoverUnknownModel(stdBody, res.status, errText);
+                    if (adopted) {
+                        emitStatus({ phase: 'model_switched', from: prevModel, to: adopted });
+                        res = await postStd();
+                        if (!res.ok) errText = await safeResponseText(res);
+                    }
+                }
+                if (!res.ok) {
+                    clearWatchdog();
+                    throw createApiError(res.status, errText,
+                        parseInt(res.headers.get('retry-after'), 10) || 0);
+                }
             }
 
             // Some backends ignore `stream: true` and answer with a plain
@@ -4089,16 +5403,18 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                 }
                 emitStatus({ phase: 'generating' });
                 const oneShotReply = salvageCodeFromThinking(
-                    deduplicateResponse(stripToolBlocks(stripControlTokens(text)).trim()),
+                    deduplicateResponse(
+                        stripTruncationEcho(stripToolBlocks(stripControlTokens(text)).trim())),
                     reasoningText
                 ) || 'No response generated.';
                 if (onChunk) onChunk(oneShotReply, oneShotReply);
                 _lastStats = buildStats(_streamStart, Date.now(),
                     data.usage?.completion_tokens || Math.ceil(oneShotReply.length / 4),
-                    data.usage || null);
+                    data.usage || null, null,
+                    { truncated: data.choices?.[0]?.finish_reason === 'length' });
                 emitStatus({ phase: 'done', stats: _lastStats });
                 conversationHistory.push({ role: 'assistant', content: oneShotReply });
-                isProcessing = false;
+                endTurn();
                 return oneShotReply;
             }
 
@@ -4122,6 +5438,7 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             // models that emit XML instead — and are ALWAYS stripped from the
             // visible reply.
             let sawToolCallDelta = false; // a structured tool_calls delta was seen (widens the idle watchdog)
+            let _finishReason = null;     // why the model stopped — "length" is the one worth showing
             let toolBuf = '';
             let toolChipCount = 0;        // fallback counter for inline blocks
             const toolLabels = [];        // cumulative chip labels  ("name: detail")
@@ -4250,6 +5567,11 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
 
                         const choice = parsed.choices?.[0];
                         const choiceDelta = choice?.delta;
+                        // Why the model stopped. "length" means it ran into
+                        // max_tokens rather than finishing — the one stop
+                        // reason the operator has to be told about, because
+                        // the reply looks finished either way.
+                        if (choice?.finish_reason) _finishReason = choice.finish_reason;
 
                         // Reasoning streamed as a dedicated field (Qwen3.5 /
                         // DeepSeek R1 hybrid thinking) — separate from
@@ -4308,7 +5630,7 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                 // hard error worth surfacing.
                 if (!reply.trim()) throw streamErr;
                 console.warn('[stream] interrupted, salvaging partial reply:', streamErr?.message || streamErr);
-                reply += '\n\n_⚠ Verbindung zum Modell unterbrochen — Teilantwort._';
+                reply += '\n\n_⚠ Connection to the model was lost — partial answer._';
             }
             clearWatchdog();
 
@@ -4340,24 +5662,41 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             // tool ran this turn — the code was delivered to disk, and lifting
             // the scratchpad draft into the reply would duplicate it.
             const wroteFiles = toolMetaArr.some(t => t && FILE_WRITE_ARG[t.name]);
-            const deduped = deduplicateResponse(stripToolBlocks(stripControlTokens(reply)));
-            const fullReply = wroteFiles ? deduped : salvageCodeFromThinking(deduped, thinkContent);
+            const deduped = deduplicateResponse(
+                stripTruncationEcho(stripToolBlocks(stripControlTokens(reply))));
+            let fullReply = wroteFiles ? deduped : salvageCodeFromThinking(deduped, thinkContent);
+            // Reasoning-only round: every token went to the scratchpad and no
+            // content delta ever arrived. Show that rather than resolving empty
+            // and letting the caller print "No response received." over an
+            // answer that exists (see salvageAnswerFromThinking).
+            fullReply = salvageAnswerFromThinking(fullReply, thinkContent, wroteFiles);
             if (onChunk) onChunk('', fullReply);
-            _lastStats = buildStats(_streamStart, _firstTokenTime, _tokenCount, _streamUsage);
+            _lastStats = buildStats(_streamStart, _firstTokenTime, _tokenCount, _streamUsage, null,
+                { truncated: _finishReason === 'length' });
             emitStatus({ phase: 'done', stats: _lastStats });
-            conversationHistory.push({ role: 'assistant', content: fullReply });
-            isProcessing = false;
+            // A blank assistant turn must never enter the history: it holds a
+            // slot, costs prompt tokens on every following request, is refused
+            // outright by some chat templates, and teaches the model that an
+            // empty reply is an acceptable shape — which is the failure we just
+            // had. The marker keeps the user↔assistant alternation valid (two
+            // consecutive user turns break templates too) without pretending
+            // anything was said.
+            conversationHistory.push({
+                role: 'assistant',
+                content: fullReply.trim() || '_(no answer)_',
+            });
+            endTurn();
             return fullReply;
         } catch (err) {
             clearWatchdog();
-            isProcessing = false;
+            endTurn();
             // Operator pressed Stop: keep the conversation intact and surface a
             // clean 'aborted' status instead of an error. A placeholder assistant
             // turn keeps history from ending on two consecutive user messages.
             if (turnAborted()) {
                 emitStatus({ phase: 'aborted' });
                 if (conversationHistory[conversationHistory.length - 1]?.role === 'user') {
-                    conversationHistory.push({ role: 'assistant', content: '_(abgebrochen)_' });
+                    conversationHistory.push({ role: 'assistant', content: '_(stopped)_' });
                 }
                 return '';
             }
@@ -4367,7 +5706,7 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             const persistable = persistableAgentMessages(agentMessages);
             if (persistable.length > 0) {
                 conversationHistory.push(...persistable);
-                conversationHistory.push({ role: 'assistant', content: '_(Fehler — der Turn brach ab, die bereits ausgeführten Tool-Schritte wurden behalten.)_' });
+                conversationHistory.push({ role: 'assistant', content: '_(Error — the turn broke off; the tool steps it had already run were kept.)_' });
             } else {
                 conversationHistory.pop();
             }
@@ -4504,6 +5843,15 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             sessionPromptTokens: _sessionPromptTokens,
             sessionCompletionTokens: _sessionCompletionTokens,
             contextLength: _contextLength,
+            // The reply ran into its output ceiling (finish_reason "length")
+            // rather than finishing. The client has always KNOWN this and
+            // never said so: a capped reply reached the operator looking
+            // exactly like a complete one, just stopping mid-thought. Carried
+            // here so the turn that displays the stats can say it out loud.
+            truncated: !!turn?.truncated,
+            // What the ceiling was, so the notice can name a number the
+            // operator can act on rather than an abstract limit.
+            maxTokens: _lastMaxTokens,
             // True when tokPerSec is the engine's decode clock rather than
             // this client's stopwatch — the UI marks the difference instead
             // of presenting a derived average as a measurement.
@@ -4519,6 +5867,17 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                 : 0,
             promptProcessedTokens: measured ? m.promptTokens : 0,
             cachedTokens: measured ? m.cachedTokens : 0,
+            // TTFT decomposed, from ROUND 1's engine timings alone: what the
+            // operator actually waited for before the first token was that
+            // round's prompt processing — the turn-summed figures above mix
+            // in every later round's re-prefill. ttftCachedTokens is the
+            // per-turn verdict on the prefix cache: near-full prompt reuse
+            // means TTFT was genuinely model latency; near-zero reuse means
+            // the prefix changed since the previous request and the wait was
+            // an avoidable re-prefill.
+            ttftPromptMs: turn?.firstRound?.prompt_ms > 0 ? Math.round(turn.firstRound.prompt_ms) : 0,
+            ttftPromptTokens: turn?.firstRound?.prompt_n > 0 ? turn.firstRound.prompt_n : 0,
+            ttftCachedTokens: turn?.firstRound?.cache_n > 0 ? turn.firstRound.cache_n : 0,
             // Speculative decoding's actual yield. The acceptance rate decides
             // whether a draft/MTP head is buying speed or burning VRAM for
             // nothing, and it is measured per turn rather than assumed.
@@ -4619,13 +5978,38 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
     // context length) is left alone: guessing a ceiling would be worse than
     // deferring to the backend's own.
     const OUTPUT_TOKEN_FLOOR = 1024; // a reply capped below this is not worth sending
+    // Below this much room, a thinking model cannot both think and answer: the
+    // scratchpad eats the budget and the content channel stays empty. Used as
+    // a second auto-compression trigger, so "how full is the window" and "can a
+    // reply still fit" are both asked before the turn starts.
+    const OUTPUT_ROOM_MIN = OUTPUT_TOKEN_FLOOR * 4;
     const CONTEXT_HEADROOM = 512;    // chat-template framing the char estimate misses
+    const UNKNOWN_WINDOW_CAP = 8192; // the most a request may ask of a window nobody has measured
     function clampMaxTokens(requested, messages) {
         const limit = getContextLimit();
-        if (!(limit > 0) || !(requested > 0)) return requested;
-        const estimated = Math.ceil(
-            (estimateMessagesChars(messages) + estimateToolSchemaChars()) / 4
-        );
+        if (!(requested > 0)) return requested;
+        // An unknown window used to pass the tier's ask through untouched —
+        // "defer to the backend's own ceiling". SGLang falsified that: its
+        // max_tokens is spent from the window up front and an over-committed
+        // request is a hard 400, so an unclamped 32k ask against an unknown
+        // window is a guaranteed reject on every 32k backend ("Hi" + 32768
+        // completion = 37748 > 32768). SGLang's window is now probed via
+        // /get_server_info (see detectContextLength); for a backend that
+        // reports nothing at all, keep asking modestly: a reply truncated at
+        // the cap is visible and recoverable where a 400 kills the turn.
+        if (!(limit > 0)) return Math.min(requested, UNKNOWN_WINDOW_CAP);
+        // The raw chars/4 estimate reads LOW on real tokenizers (German prose
+        // and code sit nearer 3.5 chars/token), and an over-committed request
+        // is a hard 400 from the backend ("requested a total of N tokens"),
+        // not a graceful trim — so THIS estimate must read high. Scale by the
+        // learned real-over-estimate ratio once usage has taught it (never
+        // below 1: a ratio that shrinks the prompt would widen the room the
+        // window may not have); until calibrated, assume the pessimistic end
+        // of BPE at chars/3.5.
+        const chars = estimateMessagesChars(messages) + estimateToolSchemaChars();
+        const estimated = _tokenEstimateRatio
+            ? Math.ceil((chars / 4) * Math.max(_tokenEstimateRatio, 1))
+            : Math.ceil(chars / 3.5);
         // Real prompt_tokens describe the PREVIOUS request; inside a tool loop
         // the next one is strictly bigger, so keep whichever is more pessimistic.
         const prompt = Math.max(_sessionPromptTokens || 0, estimated);
@@ -4662,20 +6046,55 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
     // backend also counted, and grows only with what has been appended since —
     // which is the point: a meter that says "~" forever teaches the operator to
     // ignore it, and one that drops the "~" while still guessing is worse.
-    function contextReading() {
-        if (conversationHistory.length === 0) return { used: 0, measured: 0, estimated: 0 };
+    function contextReading(includeLive = false) {
+        if (conversationHistory.length === 0) return { used: 0, measured: 0, estimated: 0, live: 0 };
         const raw = estimateHistoryTokens();
         // The anchor only holds while the history is still an EXTENSION of
         // what was measured. Compression rewrites it, loading a chat replaces
         // it — both shrink the estimate below the anchor's, and both must fall
         // back to scaling rather than add growth to a size that no longer
         // describes this conversation.
+        let r;
         if (_ctxAnchor && _ctxAnchor.estimate > 0 && raw >= _ctxAnchor.estimate) {
             const grown = Math.round((raw - _ctxAnchor.estimate) * (_tokenEstimateRatio || 1));
-            return { used: _ctxAnchor.tokens + grown, measured: _ctxAnchor.tokens, estimated: grown };
+            r = { used: _ctxAnchor.tokens + grown, measured: _ctxAnchor.tokens, estimated: grown, live: 0 };
+        } else {
+            const used = _tokenEstimateRatio ? Math.round(raw * _tokenEstimateRatio) : raw;
+            r = { used, measured: 0, estimated: used, live: 0 };
         }
-        const used = _tokenEstimateRatio ? Math.round(raw * _tokenEstimateRatio) : raw;
-        return { used, measured: 0, estimated: used };
+        // The overlay describes a turn that is running. Outside one it must
+        // not survive: the gate lives here so no `return` path in sendStream
+        // has to remember to tear it down.
+        if (!includeLive || !isProcessing) return r;
+        return withLiveTurn(r);
+    }
+
+    // Fold the running turn into a reading. Two sources, best first:
+    //   - a prompt_tokens the engine reported for a round of THIS turn already
+    //     covers history + the tool transcript that had accumulated by then,
+    //     so it replaces the estimate for that part outright;
+    //   - otherwise the pending transcript is char-counted and scaled by the
+    //     same ratio the rest of the reading uses.
+    // The round in flight is added on top either way: its tokens are in the
+    // model's slot right now but in no prompt any request has carried yet.
+    function withLiveTurn(r) {
+        if (!_liveTurn) return r;
+        const pending = _liveTurn.pendingChars > 0
+            ? Math.round((_liveTurn.pendingChars / 4) * (_tokenEstimateRatio || 1))
+            : 0;
+        // max(), not +: the measured prompt and the estimate describe the same
+        // messages, so adding them would double-count the transcript.
+        const base = Math.max(r.used + pending, _liveTurn.promptTokens);
+        const grown = Math.max(0, base - r.used);          // transcript added this turn
+        const live = grown + _liveTurn.roundTokens;         // …plus the round in flight
+        // How much of that growth a reported prompt_tokens actually counted.
+        const liveMeasured = Math.min(grown, Math.max(0, _liveTurn.promptTokens - r.used));
+        return {
+            used: r.used + live,
+            measured: r.measured + liveMeasured,
+            estimated: r.estimated + (live - liveMeasured),
+            live,
+        };
     }
 
     // Snapshot for the UI context meter. `used` is the calibrated live estimate;
@@ -4683,7 +6102,10 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
     // the UI keeps showing "~" while the reading is still a blind chars/4 guess.
     function getContextUsage() {
         const limit = getContextLimit();
-        const r = contextReading();
+        // Live: a meter that only moves at turn boundaries is a meter that
+        // reports the past. The overlay is zero outside a turn, so a reading
+        // taken between turns is exactly what it always was.
+        const r = contextReading(true);
         const used = r.used;
         // Marked estimated while ANY of the reading is a char count — which is
         // the honest bar, and a lower one than "the backend has reported at
@@ -4705,6 +6127,11 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             compressing: _compressing,
             // Where the DENOMINATOR came from — see _contextSource.
             limitSource: _contextSource,
+            // The running turn's contribution, and whether one is running at
+            // all — so the meter can show that the number it holds is moving
+            // rather than settled.
+            live: r.live || 0,
+            streaming: isProcessing && !!_liveTurn,
         };
     }
 
@@ -4730,6 +6157,11 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
     // absolute budget engages compression on genuinely long conversations.
     const COMPRESS_FALLBACK_TOKENS = 16000;
     let _compressing = false;
+    // The in-flight compression run, when one is happening in post-turn idle
+    // time (runIdleWork). A turn that starts mid-compression awaits this
+    // BEFORE pushing its user message, so the history swap can never eat a
+    // message it didn't measure (see sendStream).
+    let _compressPromise = null;
 
     const COMPRESS_SYSTEM_PROMPT = `You compress conversation history. Write a dense summary of the conversation that preserves: the operator's goals and constraints, decisions made, important facts/numbers/paths/URLs, tool actions taken and their key results, and any unfinished work or open questions. Use short bullet points. Match the conversation's language (German or English). Output ONLY the summary — no preamble, no headings, no commentary.`;
 
@@ -4760,7 +6192,14 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
         // fall back to an absolute budget so compression still engages instead
         // of silently never firing.
         const trigger = limit > 0 ? limit * COMPRESS_THRESHOLD : COMPRESS_FALLBACK_TOKENS;
-        if (used < trigger) return false;
+        // Two ways to be too full. The fraction is the usual one; the second is
+        // the one the operator actually feels — the ROOM a reply has left. Once
+        // that drops under OUTPUT_ROOM_MIN, clampMaxTokens is handing the model
+        // a budget too small to think AND answer in, which is how a turn ends
+        // up empty. They diverge whenever the real prompt measurement runs
+        // ahead of the fraction the char estimate produced.
+        const cramped = limit > 0 && (limit - used - CONTEXT_HEADROOM) < OUTPUT_ROOM_MIN;
+        if (used < trigger && !cramped) return false;
         // Anti-thrash: only fire when enough OLDER history has accumulated to be
         // worth folding away. After a compression the head is a single summary
         // turn, so this stops us from re-summarizing it every message when usage
@@ -4771,7 +6210,17 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
 
     // Replace older history with an LLM-generated summary, keeping the last
     // few messages verbatim. Exposed for the manual "compress now" action.
-    async function compressContext(emitStatus = null) {
+    // Thin wrapper: remembers the in-flight run in _compressPromise so a turn
+    // starting mid-compression can await the history swap instead of racing it.
+    function compressContext(emitStatus = null) {
+        if (_compressing) return Promise.resolve(false);
+        const run = _compressContextInner(emitStatus);
+        _compressPromise = run;
+        run.catch(() => false).then(() => { if (_compressPromise === run) _compressPromise = null; });
+        return run;
+    }
+
+    async function _compressContextInner(emitStatus = null) {
         if (_compressing || conversationHistory.length < 3) return false;
         _compressing = true;
         try {
@@ -4780,6 +6229,14 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             // Keep the most recent messages verbatim; summarize the rest.
             const { toSummarize, kept } = compressSplit();
             if (toSummarize.length === 0) return false;
+            // What the split measured, re-checked before the swap below: the
+            // summary takes seconds to produce, and the history can stop
+            // being what was measured in the meantime (a chat switch replaces
+            // the array via setHistory, a turn that slipped past the
+            // sendStream await appends to it). Swapping a stale summary in
+            // would silently DROP those newer messages.
+            const histRef = conversationHistory;
+            const histLen = conversationHistory.length;
 
             const transcript = toSummarize.map(msg => {
                 let text = typeof msg.content === 'string'
@@ -4802,6 +6259,10 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                 console.warn('[compress] summarization failed — keeping full history');
                 return false;
             }
+            if (conversationHistory !== histRef || conversationHistory.length !== histLen) {
+                console.warn('[compress] history changed mid-compression — keeping full history');
+                return false;
+            }
 
             const beforeTokens = _sessionPromptTokens > 0 ? _sessionPromptTokens : estimateHistoryTokens();
             conversationHistory = [
@@ -4811,6 +6272,7 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                 },
                 ...kept,
             ];
+            resetAssistantTrimLatch(); // head rewritten — cache void anyway, re-measure pressure
             // Real usage refreshes with the next turn's prompt_tokens. The
             // anchor goes with it: the history it measured no longer exists.
             _sessionPromptTokens = 0;
@@ -4836,6 +6298,7 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
 
     function clearHistory() {
         conversationHistory = [];
+        resetAssistantTrimLatch(); // fresh conversation, fresh pressure measurement
         _sessionPromptTokens = 0;
         _sessionCompletionTokens = 0;
         _ctxAnchor = null;
@@ -4845,6 +6308,7 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
 
     function setHistory(history) {
         conversationHistory = Array.isArray(history) ? history : [];
+        resetAssistantTrimLatch();
         _sessionPromptTokens = 0;
         _sessionCompletionTokens = 0;
         // A loaded chat is a different conversation, and the previous one's
@@ -5077,6 +6541,10 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                 await new Promise(r => setTimeout(r, 1000 * (attempt + 1)));
                 continue;
             }
+            // A 503 carrying Retry-After is a deliberate hold, with the wait
+            // in the header — hand it straight up so the caller can retry on the SERVER'S cadence
+            // instead of burning blind 1-2s attempts inside the hold window.
+            if (res.status === 503 && res.headers.get('retry-after')) return res;
             if (res.status >= 500 && attempt < retries && !options?.signal?.aborted) {
                 await new Promise(r => setTimeout(r, 1000 * (attempt + 1)));
                 continue;
@@ -5085,7 +6553,7 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
         }
     }
 
-    function createApiError(status, body) {
+    function createApiError(status, body, retryAfterSec = 0) {
         // Carry the HTTP status on the error object so retry logic can tell
         // transient 5xx failures apart from hard 4xx errors.
         const withStatus = (err) => { err.status = status; return err; };
@@ -5093,7 +6561,17 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             return withStatus(new Error('Authentication required. Please refresh the page and log in again.'));
         }
         if (status === 502 || status === 503) {
-            return withStatus(new Error('The model backend is not reachable. Start LM Studio / llama.cpp / Ollama, or check the backend URL in Settings.'));
+            // The backend often SAYS why in the body (llama.cpp: "Loading
+            // model"). Hardcoding "not reachable" here told the operator their
+            // server was down while it was merely not ready yet.
+            let reason = '';
+            try { reason = JSON.parse(body)?.error?.message || JSON.parse(body)?.error || ''; } catch { /* not JSON */ }
+            if (typeof reason !== 'string') reason = '';
+            const err = new Error(reason
+                ? `LLM backend busy (${status}): ${reason}`
+                : 'The model backend is not reachable. Start LM Studio / llama.cpp / Ollama, or check the backend URL in Settings.');
+            if (retryAfterSec > 0) err.retryAfterMs = retryAfterSec * 1000;
+            return withStatus(err);
         }
         if (status === 504) {
             return withStatus(new Error('Request timed out. The model may be overloaded — try again or use a smaller model.'));
@@ -5112,6 +6590,21 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
                 return withStatus(new Error(`Failed to load ${modelName}. The model may not be downloaded or is incompatible with your hardware. Check LM Studio to verify the model is available.`));
             }
         } catch { /* not JSON, fall through */ }
+        // An unknown-model rejection that recoverUnknownModel could not heal
+        // (several models served, so the pick is the operator's). The raw 404
+        // JSON told them nothing about what to do — name the id that is gone
+        // and the ones that are actually there. Outside the JSON block on
+        // purpose: parseUnknownModel unwraps the envelope itself and reads a
+        // plain-text rejection just as well.
+        const dead = parseUnknownModel(status, body);
+        if (dead !== null) {
+            const named = dead || getModelId() || 'the selected model';
+            const shown = _lastModelCatalog.slice(0, 6).join(', ');
+            const more = _lastModelCatalog.length > 6 ? ', …' : '';
+            return withStatus(new Error(_lastModelCatalog.length
+                ? `The backend does not serve "${named}". It serves: ${shown}${more}. Pick one in Settings → MODEL.`
+                : `The backend does not serve "${named}". Check that it is running with the model you expect, then re-pick it in Settings → MODEL.`));
+        }
         return withStatus(new Error(`LLM API error (${status}): ${body || 'Unknown error'}`));
     }
 
@@ -5168,17 +6661,21 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             _contextSource = live.source === 'slots' ? 'backend' : (live.source || 'gateway');
             return _contextLength;
         }
-        if (!activeId) return _contextLength;
-        try {
-            const native = await _lmsApi('/api/v0/models');
-            const entry = Array.isArray(native?.data)
-                ? native.data.find(m => m?.id === activeId) || null
-                : null;
-            if (entry) {
-                _contextLength = entry.loaded_context_length || entry.max_context_length || _contextLength;
-                if (_contextLength) _contextSource = 'catalog';
-            }
-        } catch { /* best effort — leave _contextLength as-is */ }
+        // Only the catalog lookup needs a model id to match on — the /props
+        // probe below answers for whatever is loaded, id or not, so a plain
+        // llama-server with no model selected still learns its window.
+        if (activeId) {
+            try {
+                const native = await _lmsApi('/api/v0/models');
+                const entry = Array.isArray(native?.data)
+                    ? native.data.find(m => m?.id === activeId) || null
+                    : null;
+                if (entry) {
+                    _contextLength = entry.loaded_context_length || entry.max_context_length || _contextLength;
+                    if (_contextLength) _contextSource = 'catalog';
+                }
+            } catch { /* best effort — leave _contextLength as-is */ }
+        }
         // llama.cpp's llama-server has no /api/v0/models. Its GET /props
         // reports the per-slot context the server was actually started with
         // (default_generation_settings.n_ctx) — the real usable window, unlike
@@ -5190,22 +6687,46 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             const nCtx = parseInt(props?.default_generation_settings?.n_ctx, 10);
             if (nCtx > 0) { _contextLength = nCtx; _contextSource = 'props'; }
         }
+        // SGLang answers none of the probes above — no /context snapshot, no
+        // /api/v0/models catalog, no /props. Its native GET /get_server_info
+        // reports the resolved per-request window as context_length (the
+        // --context-length launch flag when given, else the model config's
+        // maximum). Without this probe an SGLang window stays unknown and
+        // clampMaxTokens caps every reply at UNKNOWN_WINDOW_CAP — which a
+        // thinking model spends inside its reasoning before the visible
+        // answer starts. max_req_input_len is the fallback for a build that
+        // reports no context_length: it is derived from the same window.
+        if (!_contextLength) {
+            const info = await _lmsApi('/get_server_info', { timeout: 4000 });
+            const ctx = parseInt(info?.context_length, 10)
+                || parseInt(info?.max_req_input_len, 10);
+            if (ctx > 0) { _contextLength = ctx; _contextSource = 'sglang'; }
+        }
         return _contextLength;
     }
 
     // Returns an array of LM Studio model ids for the MODEL dropdown.
     async function fetchModels() {
         const models = await _fetchModelList();
-        // Capture the context window of the active model when reported
+        // Capture the context window of the active model when reported — but
+        // only as a FALLBACK. The catalog is the weakest source (it can report
+        // a training max, or the full -c that llama-server divides across its
+        // slots — see detectContextLength), and this runs on every settings-
+        // dialog open, so letting it overwrite a live per-slot measurement
+        // regressed a correct denominator to an inflated one. It also only
+        // ever describes the ACTIVE model — adopting models[0]'s window when
+        // the active id is missing from the list sized the meter off an
+        // unrelated model.
         const activeId = getModelId();
-        const active = models.find(m => m.id === activeId) || models[0];
-        if (active) {
-            // Remember WHICH model is answering, so template quirks can be
-            // detected on the "auto" setting instead of falling through to
-            // "unknown" and picking the wrong request shape.
-            if (active.id) _resolvedModelId = active.id;
-            _contextLength = active.context_length || active.max_model_len || active.context_window || 0;
-            if (_contextLength) _contextSource = 'catalog';
+        const active = activeId ? models.find(m => m.id === activeId) : null;
+        // Remember WHICH model is answering, so template quirks can be
+        // detected on the "auto" setting instead of falling through to
+        // "unknown" and picking the wrong request shape.
+        const answering = active || (activeId ? null : models[0]);
+        if (answering?.id) _resolvedModelId = answering.id;
+        if (answering && (!_contextLength || _contextSource === 'catalog')) {
+            const ctx = answering.context_length || answering.max_model_len || answering.context_window || 0;
+            if (ctx) { _contextLength = ctx; _contextSource = 'catalog'; }
         }
         // LM Studio's OpenAI-compat /v1/models omits context length — probe the
         // native endpoint so the meter and auto-compression know the real window.
@@ -5577,6 +7098,10 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
         clearHistory,
         setHistory,
         getSavedChats,
+        // The restore paths need to tell conversation from tool plumbing —
+        // XML-protocol tool results are stored as user-role turns, and only
+        // this module knows that shape.
+        isXmlToolResponseTurn,
         saveCurrentChat,
         updateChat,
         loadChat,
@@ -5590,6 +7115,7 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
         getApiBase,
         getLmStudioUrl,
         setToolApprovalHandler,
+        setAskQuestionsHandler,
         resetApprovalSession,
         compressContext,
         getContextUsage,
@@ -5629,6 +7155,10 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
         // Evidence trail of the most recent turn — real tool outcomes
         // { name, ok, error } consumed by the UI's evidence meter.
         getTurnToolEvents() { return [..._turnToolEvents]; },
+        // Claimed-but-unbacked action detector — shared with the evidence
+        // meter (js/app.js) so the UI flags any claim the correction round
+        // did not talk the model out of.
+        findUnbackedActionClaims,
         get lastStats() { return _lastStats; },
         get lastPromptBreakdown() { return _lastPromptBreakdown; },
         // Internals exposed for tests only (tests/tools/tiered_loading.test.js)
@@ -5641,10 +7171,23 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             extractImplicitThink,
         },
         _tiering: {
+            // For tests/tools/context_clamp.test.js — the clamp scales its
+            // prompt estimate by the learned ratio; tests set it directly.
+            setTokenEstimateRatio: (r) => { _tokenEstimateRatio = r; },
+            // For tests/tools/toolcall_replay.test.js — the replay sanitizer.
+            sanitizeToolCallsForReplay,
             CORE_TOOL_NAMES,
             beginTurnActiveTools,
+            newPromptTurn,
             getActiveTools,
             handleToolSearchLocal,
+            // For tests/tools/ask_user_question.test.js — the operator-question
+            // normalizer and the local handler that blocks on the button card.
+            normalizeAskQuestions,
+            handleAskUserLocal,
+            MAX_ASK_QUESTIONS,
+            MAX_ASK_OPTIONS,
+            MAX_ASK_CALLS_PER_TURN,
             noteToolsUsed,
             activateTools,
             buildRequestBody,
@@ -5660,6 +7203,18 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             persistableAgentMessages,
             PRESERVED_THINKING_ROUNDS,
             PRESERVED_THINKING_CHARS,
+            // For tests/tools/context_overflow.test.js — the overflow-400
+            // parser and the in-place recovery it feeds.
+            parseContextOverflow,
+            noteContextOverflow,
+            // For tests/tools/unknown_model.test.js — the unknown-model
+            // rejection parser, the replacement picker and the recovery that
+            // adopts what the backend actually serves.
+            parseUnknownModel,
+            pickReplacementModel,
+            recoverUnknownModel,
+            createApiError,
+            promoteLateToolsIfUnused,
         },
         // Internals exposed for tests only (tests/tools/effort_tiers.test.js)
         // — the per-effort agent budgets and the per-turn repeat-call guard.
@@ -5667,6 +7222,14 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             EFFORT_PROFILES,
             toolRoundCap,
             executeToolCallsGuarded,
+            // AUTO-DEBUG (tests/tools/auto_debug.test.js)
+            autoDebugEnabled,
+            parseAutoDebugResult,
+            autoDebugMessage,
+            // The no-op success-loop guard (identical call + identical output).
+            noopLoopNotice,
+            recordSuccessRepeat,
+            REPEAT_NOOP_LIMIT,
         },
         // Internals exposed for tests only (tests/tools/context_usage.test.js)
         // — the calibrated context reading the meter and auto-compression share,
@@ -5676,6 +7239,37 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             currentContextTokens,
             contextReading,
             estimateHistoryTokens,
+            // The live in-flight overlay: the turn hooks, and the fold itself
+            // separately from the isProcessing gate that contextReading puts
+            // in front of it — so a test can drive a turn's growth without
+            // standing up a whole streaming run.
+            beginLiveTurn,
+            noteLivePending,
+            noteLiveRoundTokens,
+            noteLivePromptTokens,
+            withLiveTurn,
+        },
+        // Internals exposed for tests only (tests/tools/history_shortening.test.js)
+        // — the history-compression pass and the echo guard that keeps its
+        // marker from being copied back into a reply.
+        _history: {
+            buildMessages,
+            cutAtBoundary,
+            closeOpenFence,
+            stripTruncationEcho,
+            HISTORY_SHORTENED_NOTE,
+            TOOL_DIGEST_NOTE,
+            OLD_ASSISTANT_KEEP_CHARS,
+            ASSISTANT_TRIM_PRESSURE,
+        },
+        // Internals exposed for tests only (tests/tools/empty_reply.test.js)
+        // — the two salvage passes that stand between an empty content channel
+        // and a blank bubble, and the lever the forced final pulls to get one.
+        _output: {
+            salvageCodeFromThinking,
+            salvageAnswerFromThinking,
+            forceNoThinking,
+            SALVAGE_THINK_MAX_CHARS,
         },
         // Internals exposed for tests only (tests/tools/style_sampling.test.js)
         // — the style→sampling table and the resolved params it produces.
@@ -5694,6 +7288,7 @@ Multiple parallel calls: emit multiple <tool_call> blocks back-to-back. Tool res
             PERSONAS,
             isPersona,
             buildStyleInstructions,
+            detectContextLength,
         },
         get sessionTokens() {
             const total = _sessionPromptTokens + _sessionCompletionTokens;

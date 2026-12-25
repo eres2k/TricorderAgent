@@ -26,8 +26,7 @@
      WORKSPACE                the sandboxed directory tools write into
      SYSTEM INFO              CPU/GPU/process/network readouts
      SHELL                    /api/exec — the run_command backend
-     HTTP HELPER              httpRequest() with redirects + progress
-     WEB                      search / fetch / scrape / fact-check
+     WEB                      image proxy and /api/web/*; the work is in server/web-*.js
      STORAGE                  memory, tasks, chat logs, agent state
      BACKGROUND AGENTS        agent_spawn and friends
      SANDBOX + BROWSER        code_exec (Docker) and headless Chromium (CDP)
@@ -48,8 +47,8 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const dns = require('dns');
 const { Worker } = require('worker_threads');
+const { StringDecoder } = require('string_decoder');
 const { exec, execFile, spawn } = require('child_process');
 
 // Document text extraction (PDF, DOCX, XLSX, PPTX, ZIP…) for the read_document
@@ -71,6 +70,16 @@ catch (e) { console.error('[tools] failed to load server/tools:', e.message); }
 let toolIndex;
 try { toolIndex = require('./js/llm-tools/tool-index.js'); }
 catch (e) { console.error('[tools] failed to load tool-index:', e.message); }
+
+// Who may talk to this server, and what a spawned command gets to see. Not
+// optional: without these the server must not start.
+const { createNetGuard, LoginLimiter, bindHost, isLocalBind, clientIp, safeEqual } = require('./server/net-guard');
+const { childEnv } = require('./server/exec-env');
+const { destructive, withhold } = require('./server/destructive');
+const { isCommandAllowed, shellWrapPlan, commandNotAllowedMessage: whyNotAllowed } = require('./server/command-policy');
+
+// Textual tool-call parser, shared with the browser for the same reason.
+const { parseTextToolCalls: parseToolCallText } = require('./js/llm-tools/tool-call-parse.js');
 
 // Durable streaming: makes a model turn survive client disconnects (locked
 // phone, network switch, tab switch) and resumable by cursor. The generation is
@@ -180,6 +189,11 @@ const INTERNAL_TOKEN = crypto.randomBytes(24).toString('hex');
 // set, it is injected server-side and never exposed to the browser.
 // LLM_API_KEY is preferred; LM_STUDIO_API_KEY is kept as an alias.
 const LM_STUDIO_API_KEY = process.env.LLM_API_KEY || process.env.LM_STUDIO_API_KEY || '';
+// A request may name another backend (X-LM-Target). The key belongs to the
+// configured one and is never sent anywhere else.
+function isConfiguredBackend(url) {
+    try { return new URL(url).origin === new URL(LLM_TARGET).origin; } catch { return false; }
+}
 
 // Wall-clock budget for non-streaming server-side LLM calls (llmChatRaw). A
 // non-streaming completion sends NOTHING until generation finishes, so a long
@@ -220,6 +234,16 @@ const CODE_EXEC_IMAGES = {
 const SITE_PW = process.env.SITE_PW || '';
 const AUTH_ENABLED = !!SITE_PW;
 const COOKIE_NAME = 'tricorder_agent_auth';
+// Without a password the server listens on this computer only and answers only
+// its own pages. See server/net-guard.js.
+const BIND_HOST = bindHost();
+const netGuard = createNetGuard({
+    authEnabled: AUTH_ENABLED,
+    publicUrl: PUBLIC_URL,
+    allowedOrigins: process.env.ALLOWED_ORIGINS,
+    allowedHosts: process.env.ALLOWED_HOSTS,
+});
+const loginLimiter = new LoginLimiter();
 const COOKIE_MAX_AGE = 60 * 60 * 8; // 8 hours
 
 // --- Shell access ---
@@ -272,8 +296,8 @@ function parseCookies(header) {
 }
 
 function sanitizeRedirect(raw) {
-    if (!raw || !raw.startsWith('/')) return '/';
-    return raw;
+    // One leading slash only: '//host' and '/\\host' lead to another site.
+    return /^\/(?![/\\])[^\r\n]*$/.test(raw || '') ? raw : '/';
 }
 
 // Whether the browser reached us over TLS. Behind a tunnel/reverse proxy the
@@ -313,18 +337,16 @@ function isDirectLocalRequest(req) {
         && !req.headers['forwarded'];
 }
 
-function parseFormBody(req) {
+// A login form: small, and never allowed to take the server down. A malformed
+// body used to throw inside the 'end' handler, which ends the process.
+function parseFormBody(req, maxBytes = 16 * 1024) {
     return new Promise((resolve) => {
-        let data = '';
-        req.on('data', chunk => { data += chunk; });
-        req.on('end', () => {
-            const params = {};
-            for (const pair of data.split('&')) {
-                const [k, v] = pair.split('=').map(decodeURIComponent);
-                if (k) params[k] = v || '';
-            }
-            resolve(params);
-        });
+        const chunks = [];
+        let size = 0;
+        const done = () => resolve(Object.fromEntries(new URLSearchParams(Buffer.concat(chunks).toString('utf8'))));
+        req.on('data', (chunk) => { size += chunk.length; if (size <= maxBytes) chunks.push(chunk); });
+        req.on('end', () => (size > maxBytes ? resolve({}) : done()));
+        req.on('error', () => resolve({}));
     });
 }
 
@@ -413,7 +435,7 @@ async function handleAuth(req, res, reqId) {
 
     const sessionToken = getSessionToken();
     const cookies = parseCookies(req.headers.cookie);
-    const isAuthenticated = cookies[COOKIE_NAME] === sessionToken;
+    const isAuthenticated = safeEqual(cookies[COOKIE_NAME] || '', sessionToken);
 
     if (url.pathname === '/_auth/logout') {
         res.writeHead(302, {
@@ -430,15 +452,26 @@ async function handleAuth(req, res, reqId) {
             res.end('Not Found');
             return true;
         }
+        const ip = clientIp(req);
+        const wait = loginLimiter.wait(ip);
+        if (wait) {
+            log('WARN', 'AUTH', `#${reqId} Login locked for ${ip} (${wait}s left)`);
+            req.resume();
+            res.writeHead(429, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': String(wait), 'Cache-Control': 'no-store' });
+            res.end(`Too many wrong passwords. Try again in ${Math.ceil(wait / 60)} minute(s).\n`);
+            return true;
+        }
         const form = await parseFormBody(req);
         const submitted = form.password || '';
         const redirect = sanitizeRedirect(form.redirect || '/');
-        if (submitted === SITE_PW) {
+        if (safeEqual(submitted, SITE_PW)) {
+            loginLimiter.ok(ip);
             authRedirect(res, redirect, sessionToken, { secure: isHttpsRequest(req) });
             log('INFO', 'AUTH', `#${reqId} Password auth successful`);
             return true;
         }
-        log('WARN', 'AUTH', `#${reqId} Password auth failed`);
+        loginLimiter.fail(ip);
+        log('WARN', 'AUTH', `#${reqId} Password auth failed from ${ip}`);
         const html = renderLoginPage({ redirect, pwError: true });
         res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(html);
@@ -451,9 +484,6 @@ async function handleAuth(req, res, reqId) {
         res.writeHead(401, {
             'Content-Type': 'application/json',
             'Cache-Control': 'no-store',
-            'Access-Control-Allow-Origin': '*',
-            'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-            'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-LM-Target',
         });
         res.end(JSON.stringify({ error: { message: 'Authentication required', type: 'auth_error' } }));
         return true;
@@ -533,6 +563,7 @@ function proxyRequest(clientReq, clientRes, targetUrl, reqId) {
     delete options.headers['origin'];
     delete options.headers['referer'];
     delete options.headers['x-lm-target'];
+    delete options.headers['cookie']; // this app's own login; none of the backend's business
     // Force identity encoding for the upstream request. Merely deleting the
     // header lets some backends/middleboxes default to gzip anyway, and a
     // compressed SSE body is doubly bad: the browser must buffer-then-inflate
@@ -544,7 +575,7 @@ function proxyRequest(clientReq, clientRes, targetUrl, reqId) {
     // Inject the LM Studio API key (server-side secret, never exposed to the
     // client). Drop any client-sent Authorization first so it can't leak.
     delete options.headers['authorization'];
-    if (LM_STUDIO_API_KEY) options.headers['authorization'] = `Bearer ${LM_STUDIO_API_KEY}`;
+    if (LM_STUDIO_API_KEY && isConfiguredBackend(url)) options.headers['authorization'] = `Bearer ${LM_STUDIO_API_KEY}`;
 
     // Inspect the request body for logging ONLY when DEBUG is active. Buffering the
     // full body (vision calls carry multi-MB base64 images) just to log a one-line
@@ -603,10 +634,12 @@ function proxyRequest(clientReq, clientRes, targetUrl, reqId) {
 
         const responseHeaders = {
             ...proxyRes.headers,
-            'access-control-allow-origin': '*',
-            'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
-            'access-control-allow-headers': 'Content-Type, Authorization, X-LM-Target',
         };
+        // Many backends answer with "Access-Control-Allow-Origin: *". Which
+        // origins may read replies here is decided by net-guard.js alone.
+        for (const name of Object.keys(responseHeaders)) {
+            if (/^access-control-/i.test(name)) delete responseHeaders[name];
+        }
 
         if (isSSE) {
             responseHeaders['cache-control'] = 'no-cache, no-transform';
@@ -658,9 +691,6 @@ function proxyRequest(clientReq, clientRes, targetUrl, reqId) {
         if (clientRes.headersSent) { try { clientRes.end(); } catch {} return; }
         clientRes.writeHead(502, {
             'Content-Type': 'application/json',
-            'Access-Control-Allow-Origin': '*',
-            'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-            'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-LM-Target',
         });
         clientRes.end(JSON.stringify({
             error: {
@@ -680,9 +710,6 @@ function proxyRequest(clientReq, clientRes, targetUrl, reqId) {
         if (clientRes.headersSent) { try { clientRes.end(); } catch {} return; }
         clientRes.writeHead(504, {
             'Content-Type': 'application/json',
-            'Access-Control-Allow-Origin': '*',
-            'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-            'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-LM-Target',
         });
         clientRes.end(JSON.stringify({
             error: { message: 'LM Studio request timed out', type: 'timeout' }
@@ -714,14 +741,30 @@ function proxyRequest(clientReq, clientRes, targetUrl, reqId) {
 }
 
 // --- Static File Server ---
+// The files the browser app consists of. The project folder also holds .env, the
+// Git history and the server's own code; none of that is ever served.
+const STATIC_FILES = new Set(['index.html', 'sw.js', 'manifest.webmanifest']);
+const STATIC_DIRS = new Set(['css', 'js', 'icons']);
+function isStaticFile(resolved) {
+    const parts = path.relative(__dirname, resolved).split(path.sep);
+    if (parts.some(p => p.startsWith('.'))) return false; // also '..'
+    return parts.length === 1 ? STATIC_FILES.has(parts[0]) : STATIC_DIRS.has(parts[0]);
+}
+
 function serveStatic(req, res) {
-    let filePath = path.join(__dirname, req.url === '/' ? '/index.html' : req.url);
+    const urlPath = req.url.split('?')[0];
+    let filePath = path.join(__dirname, urlPath === '/' ? '/index.html' : urlPath);
 
     const resolved = path.resolve(filePath);
-    if (!resolved.startsWith(path.resolve(__dirname))) {
-        res.writeHead(403);
-        res.end('Forbidden');
-        return;
+    // An extensionless path is a route of the app and gets index.html below.
+    if (path.extname(filePath) || path.basename(filePath).startsWith('.')) {
+        if (!isStaticFile(resolved)) {
+            res.writeHead(404, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
+            res.end('Not Found');
+            return;
+        }
+    } else {
+        filePath = path.join(__dirname, 'index.html');
     }
 
     const ext = path.extname(filePath).toLowerCase();
@@ -729,7 +772,7 @@ function serveStatic(req, res) {
 
     const noCachePaths = ['/', '/index.html', '/sw.js', '/manifest.webmanifest'];
     const noCacheExts = ['.html', '.js', '.css'];
-    const noCache = noCachePaths.includes(req.url) || noCacheExts.includes(ext);
+    const noCache = noCachePaths.includes(urlPath) || noCacheExts.includes(ext);
     const cacheHeaders = noCache
         ? { 'Cache-Control': 'no-cache, no-store, must-revalidate', 'Pragma': 'no-cache', 'Expires': '0' }
         : {};
@@ -767,10 +810,12 @@ function serveStatic(req, res) {
 // --- Server Management API ---
 function readJsonBody(req) {
     return new Promise((resolve) => {
-        let data = '';
-        req.on('data', chunk => { data += chunk; });
+        // Joined as bytes: a character split between two chunks must stay whole.
+        const chunks = [];
+        req.on('data', chunk => { chunks.push(chunk); });
+        req.on('error', () => resolve({}));
         req.on('end', () => {
-            try { resolve(data ? JSON.parse(data) : {}); }
+            try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}); }
             catch { resolve({}); }
         });
     });
@@ -779,7 +824,6 @@ function readJsonBody(req) {
 function jsonRes(res, status, data) {
     res.writeHead(status, {
         'Content-Type': 'application/json',
-        'Access-Control-Allow-Origin': '*',
     });
     res.end(JSON.stringify(data));
 }
@@ -913,7 +957,7 @@ function shell(cmd, timeout = 10000) {
         // windowsHide:true prevents a cmd.exe window from flashing on Windows
         // for every exec call — critical because the system snapshot sampler
         // runs this helper on a 60s interval.
-        exec(cmd, { timeout, cwd: WORKSPACE_DIR, windowsHide: true }, (err, stdout) => {
+        exec(cmd, { timeout, cwd: WORKSPACE_DIR, env: childEnv(), windowsHide: true }, (err, stdout) => {
             if (err) reject(err);
             else resolve(stdout.trim());
         });
@@ -952,7 +996,13 @@ function collapseCarriageReturns(text) {
 // onProgress lets the UI show the same moving progress bar a terminal would.
 function runCommandStreaming(cmd, { timeout = 15000, cwd = WORKSPACE_DIR, onProgress = null } = {}) {
     return new Promise((resolve) => {
-        const child = spawn(cmd, { shell: true, cwd, windowsHide: true });
+        // A string is a command line for the shell; an array comes from
+        // shellWrapPlan() and is passed on without being parsed again.
+        const child = Array.isArray(cmd)
+            ? spawn(cmd[0], cmd.slice(1), { cwd, env: childEnv(), windowsHide: true })
+            : spawn(cmd, { shell: true, cwd, env: childEnv(), windowsHide: true });
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
         const MAX_BUF = 1024 * 1024;
         let buf = '';
         let timedOut = false;
@@ -1009,7 +1059,7 @@ function runCommandStreaming(cmd, { timeout = 15000, cwd = WORKSPACE_DIR, onProg
         };
 
         const conclude = (code) => {
-            if (timedOut) finish(false, code == null ? 1 : code, `[Killed: exceeded ${Math.round(timeout / 1000)}s timeout]`);
+            if (timedOut) finish(false, code == null ? 1 : code, `[Killed: exceeded ${Math.round(timeout / 1000)}s timeout. Pass a larger timeout in milliseconds (max 300000), or start a longer job in the background with agent_spawn]`);
             else finish(code === 0, code == null ? 1 : code, code == null ? '[Process terminated by signal]' : null);
         };
         child.on('error', (err) => finish(false, 1, `[Process error: ${err.message}]`));
@@ -1210,82 +1260,19 @@ async function handleDashboardApi(req, res, reqId) {
     jsonRes(res, 404, { error: 'Unknown dashboard endpoint' });
 }
 
-// --- Command Execution API (Desktop Commander integration) ---
-// Allows executing safe shell commands from the frontend.
-// Restricted to a whitelist of read-only / monitoring commands.
-// NOTE ON SCOPE: the shell interpreters at the bottom (bash, sh, cmd,
-// powershell, python, node …) are themselves full code-execution entrypoints —
-// `bash -c '…'` already runs anything. So this list is a UX convenience that
-// keeps the model from being nagged about everyday tools, NOT the security
-// boundary. That's why it's broad. The real gate is that /api/exec is reachable
-// only behind the app's auth session. Every entry must be lower-case — token
-// names are normalised with commandBaseName() (lower-cased, .exe stripped)
-// before lookup.
-const ALLOWED_COMMANDS = new Set([
-    // ── System / host info ──────────────────────────────────────────────
-    'whoami', 'hostname', 'hostnamectl', 'uptime', 'date', 'cal', 'uname', 'arch',
-    'lsb_release', 'lscpu', 'lsblk', 'blkid', 'lsusb', 'lspci', 'lsmem', 'free', 'top',
-    'htop', 'vmstat', 'iostat', 'mpstat', 'sar', 'dmesg', 'sensors', 'nvidia-smi',
-    'rocm-smi', 'getconf', 'locale', 'printenv', 'env', 'id', 'groups', 'who', 'w',
-    'last', 'tty', 'timedatectl', 'systeminfo', 'ver', 'set', 'wmic', 'reg', 'sc',
-    // ── Processes / services ────────────────────────────────────────────
-    'ps', 'pgrep', 'pidof', 'lsof', 'pmap', 'tasklist', 'taskkill', 'kill', 'killall',
-    'docker', 'docker-compose', 'podman', 'kubectl', 'systemctl', 'service',
-    'journalctl', 'launchctl',
-    // ── Networking ──────────────────────────────────────────────────────
-    'ip', 'ifconfig', 'ipconfig', 'netstat', 'ss', 'ping', 'traceroute', 'tracert',
-    'nslookup', 'dig', 'host', 'whois', 'arp', 'route', 'getent', 'mtr', 'nc', 'ncat',
-    'ssh', 'scp', 'sftp', 'rsync', 'ssh-keygen', 'ssh-keyscan', 'nmap',
-    // ── Filesystem (read) ───────────────────────────────────────────────
-    'ls', 'dir', 'tree', 'pwd', 'realpath', 'readlink', 'dirname', 'basename', 'stat',
-    'file', 'du', 'df', 'find', 'locate', 'which', 'where', 'whereis', 'type',
-    'cat', 'tac', 'head', 'tail', 'wc', 'nl', 'mountpoint',
-    // ── Filesystem (write / mutate) ─────────────────────────────────────
-    'mkdir', 'rmdir', 'rm', 'cp', 'mv', 'ln', 'touch', 'chmod', 'chown', 'chgrp',
-    'truncate', 'install', 'mktemp', 'sync', 'shred', 'rename', 'patch',
-    // Windows file builtins (run through the cmd.exe wrapper exec() provides)
-    'copy', 'move', 'del', 'erase', 'ren', 'md', 'rd', 'xcopy', 'robocopy', 'attrib',
-    'fc', 'comp', 'mklink',
-    // ── Text processing ─────────────────────────────────────────────────
-    'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'awk', 'gawk', 'sed', 'sort', 'uniq',
-    'cut', 'tr', 'diff', 'cmp', 'comm', 'join', 'paste', 'rev', 'column', 'fold', 'fmt',
-    'expand', 'unexpand', 'tee', 'xargs', 'echo', 'printf', 'seq', 'findstr',
-    'jq', 'yq', 'xxd', 'od', 'hexdump', 'strings', 'base64', 'base32',
-    'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'cksum', 'b2sum', 'certutil',
-    // ── Archive / compression ───────────────────────────────────────────
-    'tar', 'zip', 'unzip', 'gzip', 'gunzip', 'zcat', 'bzip2', 'bunzip2', 'xz', 'unxz',
-    'zstd', 'lz4', '7z', '7za', 'cpio', 'compress',
-    // ── Fetch / transfer ────────────────────────────────────────────────
-    'curl', 'wget', 'http', 'https', 'aria2c',
-    // ── Version control ─────────────────────────────────────────────────
-    'git', 'gh', 'svn', 'hg',
-    // ── Languages / runtimes / build ────────────────────────────────────
-    'node', 'npm', 'npx', 'yarn', 'pnpm', 'bun', 'deno', 'tsc', 'ts-node',
-    'python', 'python3', 'py', 'pyw', 'pip', 'pip3', 'pipx', 'poetry', 'pytest', 'conda', 'uv',
-    'ruby', 'gem', 'bundle', 'rake', 'perl', 'php', 'composer', 'lua',
-    'go', 'gofmt', 'rustc', 'cargo', 'rustup', 'java', 'javac', 'kotlin', 'mvn', 'gradle',
-    'dotnet', 'make', 'cmake', 'ninja', 'gcc', 'g++', 'cc', 'clang', 'clang++', 'ld',
-    'pkg-config', 'rscript', 'julia', 'swift', 'swiftc',
-    // ── Linters / formatters / test runners ─────────────────────────────
-    'eslint', 'prettier', 'jest', 'mocha', 'vitest', 'ruff', 'black', 'flake8', 'mypy',
-    'pylint', 'isort', 'shellcheck',
-    // ── Cloud / devops CLIs ─────────────────────────────────────────────
-    'helm', 'terraform', 'ansible', 'vagrant', 'aws', 'gcloud', 'az', 'heroku',
-    'flyctl', 'fly', 'wrangler', 'vercel', 'netlify', 'supabase', 'doctl',
-    // ── Media / documents ───────────────────────────────────────────────
-    'ffmpeg', 'ffprobe', 'convert', 'magick', 'identify', 'mogrify', 'gs', 'pandoc',
-    'wkhtmltopdf', 'pdfinfo', 'pdftotext', 'pdftoppm', 'exiftool', 'sox', 'qpdf',
-    // ── Databases ───────────────────────────────────────────────────────
-    'sqlite3', 'psql', 'mysql', 'mariadb', 'mongosh', 'redis-cli',
-    // ── Package managers (system) ───────────────────────────────────────
-    'brew', 'apt', 'apt-get', 'apt-cache', 'dpkg', 'yum', 'dnf', 'pacman', 'snap',
-    'flatpak', 'winget', 'choco', 'scoop', 'pkg', 'port',
-    // ── Shell interpreters & code-exec entrypoints — handled specially in
-    //    isCommandAllowed() (the whole line is trusted once the leading
-    //    interpreter is allowlisted, since e.g. PowerShell/cmd one-liners are
-    //    full of $, |, > that the per-segment metacharacter check would reject).
-    'powershell', 'pwsh', 'cmd', 'bash', 'sh', 'zsh', 'fish', 'dash', 'ksh',
-]);
+// --- Command Execution API ---
+// /api/exec runs one command line for the frontend. What it accepts is decided
+// in server/command-policy.js, who may call it in server/net-guard.js and the
+// login above.
+const SHELL_OFF = 'Shell access is disabled on this server (SHELL_ENABLED=false).';
+const isToolName = (name) => !!toolIndex?.CATEGORIES.some(c => c.names?.includes(name) || (c.prefix && name.startsWith(c.prefix)));
+// The one check for every place that runs a command line: run_command,
+// agent_spawn, scheduled tasks and /api/exec. → null, or why it is refused.
+function commandProblem(command) {
+    if (!SHELL_ENABLED) return SHELL_OFF;
+    const cmd = String(command || '');
+    return shellWrapPlan(cmd) || isCommandAllowed(cmd) ? null : whyNotAllowed(cmd, isToolName);
+}
 
 // Tools that touch the filesystem, run commands, reach the outside world, or
 // destroy data — i.e. everything plan mode (read-only investigation) must
@@ -1302,60 +1289,6 @@ const MUTATING_TOOLS = new Set([
 // truth without server.js having to hard-code each new tool name.
 if (extendedTools && Array.isArray(extendedTools.mutating)) {
     for (const t of extendedTools.mutating) MUTATING_TOOLS.add(t);
-}
-
-// Split a command line on the shell operators that chain commands together.
-const SHELL_CHAIN = /\s*(?:\|\||&&|;|\||&)\s*/;
-
-// Interpreters that take arbitrary code/scripts as arguments. When one of these
-// is invoked directly it IS the allowlisted trust unit — it can already run
-// anything by design (python -c, node -e, powershell -Command, cmd /c …), so
-// subjecting it to the per-segment metacharacter/pipeline checks below buys no
-// security and actively breaks normal one-liners: a Python snippet legitimately
-// contains `;` (statement separator), `>`/`<` (comparisons, redirects), `|`
-// (bitwise/Pandas) and quotes; PowerShell uses `$`, `|`, `>` everywhere. So we
-// allow the whole line as long as the leading interpreter is allowlisted.
-// python/python3/node are included alongside the shells precisely because they
-// are full code-execution entrypoints — exactly the cases the operator reported
-// being wrongly blocked when deleting files (e.g. `cmd /c del`, `python -c
-// "import os; os.remove(...)"`, `powershell -Command "Remove-Item ..."`).
-const INTERPRETER_COMMANDS = new Set([
-    'powershell', 'pwsh', 'cmd', 'bash', 'sh', 'zsh', 'fish', 'dash', 'ksh', // shells
-    'python', 'python3', 'py', 'pyw', 'node', 'deno', 'bun',                 // JS / Python (py = Windows launcher)
-    'ruby', 'perl', 'php', 'lua', 'julia', 'rscript',                        // other -e/-r runners
-]);
-
-// Reduce a command token to its bare program name: drop any directory prefix
-// (both / and \ separators) and a trailing .exe, and lower-case it — so Windows
-// invocations like `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
-// match the allowlist just as `powershell` does.
-function commandBaseName(token) {
-    return String(token || '')
-        .replace(/^.*[\\/]/, '')
-        .replace(/\.exe$/i, '')
-        .toLowerCase();
-}
-
-function isCommandAllowed(cmd) {
-    const c = (cmd || '').trim();
-    if (!c) return false;
-    // A single exec() call runs a single command line — never allow raw
-    // newlines to smuggle a second command, regardless of interpreter.
-    if (/[\r\n]/.test(c)) return false;
-    const firstBase = commandBaseName(c.split(/\s+/)[0]);
-    // Interpreters are themselves the trust boundary: allow the whole line
-    // (with its $, |, >, ;, quotes …) provided the interpreter is allowlisted.
-    if (INTERPRETER_COMMANDS.has(firstBase)) return ALLOWED_COMMANDS.has(firstBase);
-    // Everything else: reject command substitution, variable expansion and
-    // redirects outright. Without this, an allowlisted base command can smuggle
-    // arbitrary execution past the per-segment check — e.g. `echo $(rm -rf x)`
-    // or `cat a > /etc/passwd` — because only the first word used to be checked.
-    if (/[`$<>]/.test(c) || c.includes('$(')) return false;
-    // Validate EVERY segment of a pipeline/chain, not just the first, so
-    // `ls | curl evil` can't pass on the strength of `ls` alone.
-    const segments = c.split(SHELL_CHAIN).filter(Boolean);
-    if (segments.length === 0) return false;
-    return segments.every((seg) => ALLOWED_COMMANDS.has(commandBaseName(seg.trim().split(/\s+/)[0])));
 }
 
 // Best-effort recovery of malformed tool-call JSON arguments. Local models often
@@ -1462,7 +1395,7 @@ async function handleExecApi(req, res, reqId) {
         return;
     }
     if (!SHELL_ENABLED) {
-        jsonRes(res, 403, { error: 'Shell access is disabled on this server (SHELL_ENABLED=false).' });
+        jsonRes(res, 403, { error: SHELL_OFF });
         return;
     }
 
@@ -1475,9 +1408,8 @@ async function handleExecApi(req, res, reqId) {
     }
 
     if (!isCommandAllowed(cmd)) {
-        const base = cmd.split(/\s+/)[0];
-        log('WARN', 'EXEC', `#${reqId} Blocked command: ${base}`);
-        jsonRes(res, 403, { error: `Command "${base}" is not in the allowed list. Allowed: ${[...ALLOWED_COMMANDS].sort().join(', ')}` });
+        log('WARN', 'EXEC', `#${reqId} Blocked command: ${cmd.slice(0, 80)}`);
+        jsonRes(res, 403, { error: whyNotAllowed(cmd, isToolName) });
         return;
     }
 
@@ -1520,6 +1452,7 @@ async function handleScreenshotApi(req, res, reqId) {
                 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
             },
             maxBytes,
+            blockPrivate: true,
         });
 
         // Extract metadata
@@ -1623,136 +1556,21 @@ async function handleServerApi(req, res, reqId) {
     }
 }
 
-// --- HTTP request helper with redirect following ---
-// SSRF guard for LLM-reachable HTTP tools: with { blockPrivate: true } every
-// hop (initial URL and each redirect) is rejected when the hostname — or any
-// IP it resolves to (light DNS-rebinding defence) — is private/internal.
-// Operators who deliberately want the agent to reach LAN devices can opt out
-// globally with ALLOW_PRIVATE_HTTP=true in .env.
-const ALLOW_PRIVATE_HTTP = process.env.ALLOW_PRIVATE_HTTP === 'true';
-
-function assertPublicHost(parsed) {
-    return new Promise((resolve, reject) => {
-        const host = parsed.hostname;
-        if (isPrivateHost(host)) {
-            reject(new Error(`Blocked: "${host}" is a private/internal host. Set ALLOW_PRIVATE_HTTP=true to allow LAN targets.`));
-            return;
-        }
-        // Hostname is not an IP literal — resolve it and check every address,
-        // so private-DNS tricks (public name → 192.168.x.x) are caught too.
-        if (net.isIP(host.replace(/^\[|\]$/g, ''))) { resolve(); return; }
-        dns.lookup(host, { all: true }, (err, addrs) => {
-            // Resolution failures are not a policy violation — let the actual
-            // request fail with its own (clearer) connection error.
-            if (err || !Array.isArray(addrs)) { resolve(); return; }
-            const bad = addrs.find(a => isPrivateHost(a.address));
-            if (bad) {
-                reject(new Error(`Blocked: "${host}" resolves to private address ${bad.address}. Set ALLOW_PRIVATE_HTTP=true to allow LAN targets.`));
-            } else {
-                resolve();
-            }
-        });
-    });
-}
-
-function httpRequest(url, { method = 'GET', headers = {}, body = null, maxRedirects = 5, maxBytes = 0, onProgress = null, blockPrivate = false } = {}) {
-    return new Promise((resolve, reject) => {
-        // Throttle progress callbacks so we don't flood the SSE channel.
-        let lastProgressAt = 0;
-        const safeProgress = (info) => {
-            if (!onProgress) return;
-            const now = Date.now();
-            // Always emit the terminal "end" event; throttle intermediate updates.
-            if (info.phase !== 'end' && info.phase !== 'start' && (now - lastProgressAt) < 250) return;
-            lastProgressAt = now;
-            try { onProgress(info); } catch { /* never let a progress handler break the download */ }
-        };
-
-        function doRequest(targetUrl, redirectsLeft) {
-            let parsed;
-            try { parsed = new URL(targetUrl); } catch (e) { reject(e); return; }
-            // Validate every hop (initial + redirects) when the caller opted
-            // into the SSRF guard, so a public URL can't 302 to localhost.
-            const guard = (blockPrivate && !ALLOW_PRIVATE_HTTP)
-                ? assertPublicHost(parsed)
-                : Promise.resolve();
-            guard.then(() => doRequestChecked(parsed, targetUrl, redirectsLeft)).catch(reject);
-        }
-
-        function doRequestChecked(parsed, targetUrl, redirectsLeft) {
-            const transport = parsed.protocol === 'https:' ? https : http;
-
-            safeProgress({ phase: 'start', url: targetUrl, method });
-
-            const fetchReq = transport.request(parsed, {
-                method,
-                headers,
-                timeout: 15000,
-            }, (fetchRes) => {
-                if ([301, 302, 303, 307, 308].includes(fetchRes.statusCode) && fetchRes.headers.location) {
-                    if (redirectsLeft <= 0) { reject(new Error('Too many redirects')); return; }
-                    const redirectUrl = new URL(fetchRes.headers.location, targetUrl).href;
-                    safeProgress({ phase: 'redirect', url: redirectUrl });
-                    fetchRes.resume();
-                    doRequest(redirectUrl, redirectsLeft - 1);
-                    return;
-                }
-
-                const contentLength = parseInt(fetchRes.headers['content-length'], 10) || 0;
-                safeProgress({
-                    phase: 'response',
-                    statusCode: fetchRes.statusCode,
-                    contentLength,
-                    contentType: fetchRes.headers['content-type'] || '',
-                });
-
-                let data = '';
-                let totalBytes = 0;
-                fetchRes.on('data', (chunk) => {
-                    totalBytes += chunk.length;
-                    if (!maxBytes || totalBytes <= maxBytes) data += chunk;
-                    safeProgress({
-                        phase: 'data',
-                        bytes: totalBytes,
-                        totalBytes: contentLength,
-                        statusCode: fetchRes.statusCode,
-                    });
-                });
-                fetchRes.on('end', () => {
-                    safeProgress({
-                        phase: 'end',
-                        bytes: totalBytes,
-                        totalBytes: contentLength,
-                        statusCode: fetchRes.statusCode,
-                    });
-                    resolve({ statusCode: fetchRes.statusCode, data, totalBytes, finalUrl: targetUrl, headers: fetchRes.headers });
-                });
-            });
-
-            fetchReq.on('error', reject);
-            fetchReq.on('timeout', () => { fetchReq.destroy(); reject(new Error('Request timed out')); });
-            if (body) fetchReq.write(body);
-            fetchReq.end();
-        }
-        doRequest(url, maxRedirects);
-    });
-}
+// --- HTTP client, HTML extraction, web research ---
+// server/web-http.js     bounded requests; { blockPrivate: true } refuses private and
+//                        internal hosts on every hop. ALLOW_PRIVATE_HTTP=true lets
+//                        the agent reach devices in your own network.
+// server/html-text.js    HTML to readable text, tables, links, images
+// server/web-research.js web_search, web_fetch and scrape_url with their cache
+const { applyEdit } = require('./server/file-edit');
+const { httpRequest, isPrivateHost, publicLookup } = require('./server/web-http');
+const { stripTags, htmlToReadableText, pageHeader, scrapeHtml } = require('./server/html-text');
+const { createWebResearch } = require('./server/web-research');
 
 // --- Image Proxy API ---
 // Proxies remote images through our server to avoid hotlink blocks (Wikimedia
 // and other sites with strict Referer checks) and CORS issues when embedding
 // images returned by web_search in chat responses.
-function isPrivateHost(host) {
-    if (!host) return true;
-    const h = host.toLowerCase().replace(/^\[|\]$/g, '');
-    if (h === 'localhost' || h === '0.0.0.0' || h === '::' || h === '::1') return true;
-    if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) return true;
-    if (/^172\.(1[6-9]|2[0-9]|3[01])\./.test(h)) return true;
-    if (h.endsWith('.local') || h.endsWith('.localhost') || h.endsWith('.internal')) return true;
-    if (h.startsWith('fe80:') || h.startsWith('fc') || h.startsWith('fd')) return true;
-    return false;
-}
-
 async function handleImageProxyApi(req, res, reqId) {
     const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const imageUrl = urlObj.searchParams.get('url');
@@ -1804,6 +1622,7 @@ async function handleImageProxyApi(req, res, reqId) {
                 const r = t.request(u, {
                     method: 'GET',
                     agent: ag,
+                    lookup: publicLookup, // a public name must not resolve to a private address
                     headers: {
                         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
                         'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
@@ -1840,7 +1659,10 @@ async function handleImageProxyApi(req, res, reqId) {
                     const headers = {
                         'Content-Type': ct,
                         'Cache-Control': 'public, max-age=3600',
-                        'Access-Control-Allow-Origin': '*',
+                        // An SVG opened on its own runs its scripts, and here it
+                        // would run them on the origin of this app.
+                        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox",
+                        'X-Content-Type-Options': 'nosniff',
                     };
                     if (upstream.headers['content-length']) {
                         headers['Content-Length'] = upstream.headers['content-length'];
@@ -1889,7 +1711,7 @@ function imgProxyUrl(imageUrl) {
     return `/api/img-proxy?url=${encodeURIComponent(imageUrl)}`;
 }
 
-async function fetchDuckDuckGoImages(query, max = 4) {
+async function fetchDuckDuckGoImages(query, max = 4, signal = null) {
     try {
         // Step 1: request the image-search landing page to obtain the vqd token
         const { data: homepage } = await httpRequest(
@@ -1900,7 +1722,7 @@ async function fetchDuckDuckGoImages(query, max = 4) {
                     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
                     'Accept-Language': 'en-US,en;q=0.9',
                 },
-                maxBytes: 200000,
+                maxBytes: 200000, signal,
             }
         );
         // vqd tokens are alphanumeric+dash, e.g. "3-12345..." or "3-ABCdef..."
@@ -1925,7 +1747,7 @@ async function fetchDuckDuckGoImages(query, max = 4) {
                 'X-Requested-With': 'XMLHttpRequest',
                 'Referer': 'https://duckduckgo.com/',
             },
-            maxBytes: 300000,
+            maxBytes: 300000, signal,
         });
 
         let parsed;
@@ -1952,7 +1774,7 @@ async function fetchDuckDuckGoImages(query, max = 4) {
     }
 }
 
-async function fetchWikipediaImage(query) {
+async function fetchWikipediaImage(query, signal = null) {
     try {
         // Step 1: opensearch to find the best matching article title
         const openSearchUrl = `https://en.wikipedia.org/w/api.php?action=opensearch&format=json&limit=1&search=${encodeURIComponent(query)}`;
@@ -1961,7 +1783,7 @@ async function fetchWikipediaImage(query) {
                 'User-Agent': 'Tricorder/2.0 (image search helper)',
                 'Accept': 'application/json',
             },
-            maxBytes: 20000,
+            maxBytes: 20000, signal,
         });
         let openSearch;
         try { openSearch = JSON.parse(osData); }
@@ -1977,7 +1799,7 @@ async function fetchWikipediaImage(query) {
                 'User-Agent': 'Tricorder/2.0 (image search helper)',
                 'Accept': 'application/json',
             },
-            maxBytes: 60000,
+            maxBytes: 60000, signal,
         });
         if (statusCode >= 400) return null;
         let summary;
@@ -2001,13 +1823,11 @@ async function fetchWikipediaImage(query) {
     }
 }
 
-async function fetchOpenGraphImages(urls, max = 3) {
+async function fetchOpenGraphImages(urls, max = 3, signal = null) {
     const out = [];
     // Parallel with a hard 3s per-URL budget — one slow page must not stall
     // the whole web_search tool call.
-    const OG_TIMEOUT_MS = 3000;
-    const withTimeout = (p) => Promise.race([p, new Promise(resolve => setTimeout(() => resolve(null), OG_TIMEOUT_MS))]);
-    const jobs = urls.slice(0, max).map((u) => withTimeout((async () => {
+    const jobs = urls.slice(0, max).map(async (u) => {
         try {
             const { data, statusCode } = await httpRequest(u, {
                 headers: {
@@ -2015,7 +1835,7 @@ async function fetchOpenGraphImages(urls, max = 3) {
                     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
                     'Accept-Language': 'en-US,en;q=0.9',
                 },
-                maxBytes: 80000,
+                maxBytes: 80000, signal, timeoutMs: 3000, blockPrivate: true,
             });
             if (statusCode >= 400) return null;
             const ogMatch = data.match(/<meta[^>]+property=["']og:image(?::secure_url)?["'][^>]*content=["']([^"']+)["']/i) ||
@@ -2043,433 +1863,100 @@ async function fetchOpenGraphImages(urls, max = 3) {
                 provider: 'opengraph',
             };
         } catch { return null; }
-    })()));
+    });
     const settled = await Promise.all(jobs);
     for (const r of settled) if (r) out.push(r);
     return out;
 }
 
-// --- Web tool result cache ---------------------------------------------------
-// Small in-memory LRU with TTL for web_search and web_fetch results. Repeat
-// queries within the TTL window (common in multi-step agent loops) skip the
-// network round-trip. Only successful responses are cached.
-const _webToolCache = new Map(); // key → { at, value }
-const WEB_CACHE_MAX = 50;
-const WEB_CACHE_TTL_MS = 10 * 60 * 1000;
-function webCacheGet(key) {
-    const hit = _webToolCache.get(key);
-    if (!hit) return null;
-    if (Date.now() - hit.at > WEB_CACHE_TTL_MS) { _webToolCache.delete(key); return null; }
-    _webToolCache.delete(key);
-    _webToolCache.set(key, hit); // refresh LRU position
-    return hit.value;
-}
-function webCacheSet(key, value) {
-    _webToolCache.set(key, { at: Date.now(), value });
-    if (_webToolCache.size > WEB_CACHE_MAX) _webToolCache.delete(_webToolCache.keys().next().value);
+// opts.searchImages is SearXNG's image search when web_search runs on it;
+// DuckDuckGo's image endpoint answers otherwise, and when SearXNG has none.
+async function searchImages(query, max, signal, viaSearxng) {
+    if (viaSearxng) {
+        try {
+            const found = (await viaSearxng(query, signal)).slice(0, max).map(r => ({
+                title: (r.title || '').substring(0, 200), thumbnail: imgProxyUrl(r.thumbnail || r.image),
+                image: imgProxyUrl(r.image), source: r.source || '', provider: 'searxng',
+            }));
+            if (found.length) return found;
+        } catch (err) {
+            log('DEBUG', 'WEB', `SearXNG image search failed: ${err.message}`);
+        }
+    }
+    return fetchDuckDuckGoImages(query, max, signal);
 }
 
-// Combines DuckDuckGo + Wikipedia + OpenGraph images. Runs the primary sources
-// in parallel; falls back to OpenGraph on the top text results if needed.
+// Combines web image search + Wikipedia + OpenGraph images. Runs the primary
+// sources in parallel; falls back to OpenGraph on the top text results if needed.
 async function gatherImagesForQuery(query, textResults, opts = {}) {
-    const maxImages = opts.maxImages || 6;
-    const [ddg, wiki] = await Promise.all([
-        fetchDuckDuckGoImages(query, 4).catch(() => []),
-        fetchWikipediaImage(query).catch(() => null),
-    ]);
-    const out = [];
-    const seen = new Set();
-    if (wiki && wiki.image && !seen.has(wiki.image)) { out.push(wiki); seen.add(wiki.image); }
-    for (const im of ddg) {
-        if (out.length >= maxImages) break;
-        if (seen.has(im.image)) continue;
-        seen.add(im.image);
-        out.push(im);
-    }
-    if (out.length < 3 && Array.isArray(textResults) && textResults.length > 0) {
-        const urls = textResults.map(r => r.url).filter(Boolean).slice(0, 3);
-        const og = await fetchOpenGraphImages(urls, 3).catch(() => []);
-        for (const im of og) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const signal = controller.signal;
+    try {
+        const maxImages = opts.maxImages || 6;
+        const [ddg, wiki] = await Promise.all([
+            searchImages(query, 4, signal, opts.searchImages).catch(() => []),
+            fetchWikipediaImage(query, signal).catch(() => null),
+        ]);
+        const out = [];
+        const seen = new Set();
+        if (wiki && wiki.image && !seen.has(wiki.image)) { out.push(wiki); seen.add(wiki.image); }
+        for (const im of ddg) {
             if (out.length >= maxImages) break;
             if (seen.has(im.image)) continue;
             seen.add(im.image);
             out.push(im);
         }
-    }
-    return out.slice(0, maxImages);
-}
-
-// --- Structured HTML Scraper Helpers ---
-// Pure regex-based extraction for tables, headings, metadata, links, JSON-LD.
-// Zero dependencies. Good enough for most sites; fails gracefully on messy markup.
-
-function htmlDecode(s) {
-    if (!s) return '';
-    return String(s)
-        .replace(/&amp;/g, '&')
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"')
-        .replace(/&#39;/g, "'")
-        .replace(/&apos;/g, "'")
-        .replace(/&nbsp;/g, ' ')
-        .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(parseInt(n, 10)))
-        .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCharCode(parseInt(n, 16)));
-}
-
-function stripTags(html) {
-    return htmlDecode(String(html || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
-}
-
-function scrubScripts(html) {
-    return String(html || '')
-        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-        .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
-        .replace(/<!--[\s\S]*?-->/g, ' ');
-}
-
-function extractMeta(html) {
-    const meta = { description: null, keywords: null, author: null, og: {}, twitter: {}, canonical: null };
-    const title = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1];
-    if (title) meta.title = stripTags(title);
-
-    const metaRe = /<meta\b([^>]*)>/gi;
-    let m;
-    while ((m = metaRe.exec(html)) !== null) {
-        const attrs = m[1];
-        const name = (attrs.match(/\bname\s*=\s*["']([^"']+)["']/i) || [])[1];
-        const prop = (attrs.match(/\bproperty\s*=\s*["']([^"']+)["']/i) || [])[1];
-        const content = (attrs.match(/\bcontent\s*=\s*["']([^"']*)["']/i) || [])[1];
-        if (!content) continue;
-        const decoded = htmlDecode(content);
-        const key = (name || prop || '').toLowerCase();
-        if (!key) continue;
-        if (key === 'description') meta.description = decoded;
-        else if (key === 'keywords') meta.keywords = decoded;
-        else if (key === 'author') meta.author = decoded;
-        else if (key.startsWith('og:')) meta.og[key.slice(3)] = decoded;
-        else if (key.startsWith('twitter:')) meta.twitter[key.slice(8)] = decoded;
-    }
-
-    const canonical = html.match(/<link[^>]+rel\s*=\s*["']canonical["'][^>]*href\s*=\s*["']([^"']+)["']/i);
-    if (canonical) meta.canonical = htmlDecode(canonical[1]);
-    return meta;
-}
-
-function extractHeadings(html, max = 60) {
-    const headings = [];
-    const re = /<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi;
-    let m;
-    while ((m = re.exec(html)) !== null && headings.length < max) {
-        const text = stripTags(m[2]);
-        if (text) headings.push({ level: parseInt(m[1], 10), text });
-    }
-    return headings;
-}
-
-function extractLinks(html, baseUrl, max = 80) {
-    const links = [];
-    const seen = new Set();
-    const re = /<a\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
-    let m;
-    while ((m = re.exec(html)) !== null && links.length < max) {
-        let href = htmlDecode(m[1]);
-        if (!href || href.startsWith('#') || href.startsWith('javascript:')) continue;
-        try { if (baseUrl) href = new URL(href, baseUrl).href; } catch { /* keep raw */ }
-        if (seen.has(href)) continue;
-        seen.add(href);
-        const text = stripTags(m[2]).slice(0, 200);
-        links.push({ href, text });
-    }
-    return links;
-}
-
-function extractImages(html, baseUrl, max = 40) {
-    const images = [];
-    const seen = new Set();
-    const re = /<img\b[^>]*>/gi;
-    let m;
-    while ((m = re.exec(html)) !== null && images.length < max) {
-        const tag = m[0];
-        const src = (tag.match(/\bsrc\s*=\s*["']([^"']+)["']/i) || [])[1];
-        if (!src) continue;
-        let full = htmlDecode(src);
-        try { if (baseUrl) full = new URL(full, baseUrl).href; } catch {}
-        if (seen.has(full)) continue;
-        seen.add(full);
-        const alt = (tag.match(/\balt\s*=\s*["']([^"']*)["']/i) || [])[1] || '';
-        images.push({ src: full, alt: htmlDecode(alt) });
-    }
-    return images;
-}
-
-function extractTables(html, max = 20) {
-    const tables = [];
-    const tableRe = /<table\b[^>]*>([\s\S]*?)<\/table>/gi;
-    let t;
-    while ((t = tableRe.exec(html)) !== null && tables.length < max) {
-        const inner = t[1];
-        const captionMatch = /<caption\b[^>]*>([\s\S]*?)<\/caption>/i.exec(inner);
-        const caption = captionMatch ? stripTags(captionMatch[1]) : null;
-
-        const rows = [];
-        const rowFlags = [];
-        const rowRe = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
-        let r;
-        while ((r = rowRe.exec(inner)) !== null) {
-            const rowHtml = r[1];
-            const cells = [];
-            let hasTh = false;
-            const cellRe = /<(t[hd])\b[^>]*>([\s\S]*?)<\/\1>/gi;
-            let c;
-            while ((c = cellRe.exec(rowHtml)) !== null) {
-                if (c[1].toLowerCase() === 'th') hasTh = true;
-                cells.push(stripTags(c[2]));
-            }
-            if (cells.length > 0) {
-                rows.push(cells);
-                rowFlags.push(hasTh);
+        if (out.length < 3 && Array.isArray(textResults) && textResults.length > 0) {
+            const urls = textResults.map(r => r.url).filter(Boolean).slice(0, 3);
+            const og = await fetchOpenGraphImages(urls, 3, signal).catch(() => []);
+            for (const im of og) {
+                if (out.length >= maxImages) break;
+                if (seen.has(im.image)) continue;
+                seen.add(im.image);
+                out.push(im);
             }
         }
-        if (rows.length === 0) continue;
-
-        let headers = null;
-        let dataRows = rows;
-        if (rowFlags[0]) {
-            headers = rows[0];
-            dataRows = rows.slice(1);
-        }
-        const colCount = rows.reduce((mx, row) => Math.max(mx, row.length), 0);
-        tables.push({
-            caption,
-            headers,
-            rows: dataRows,
-            rowCount: dataRows.length,
-            colCount,
-        });
-    }
-    return tables;
+        return out.slice(0, maxImages);
+    } finally { clearTimeout(timer); }
 }
 
-function extractJsonLd(html, max = 10) {
-    const results = [];
-    const re = /<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
-    let m;
-    while ((m = re.exec(html)) !== null && results.length < max) {
-        try { results.push(JSON.parse(m[1].trim())); }
-        catch { /* malformed JSON-LD; skip */ }
-    }
-    return results;
-}
+const webResearch = createWebResearch({
+    request: httpRequest, readable: htmlToReadableText, stripTags, header: pageHeader,
+    scrape: (html, opts) => scrapeHtml(html, { ...opts, imageUrl: imgProxyUrl }),
+    gatherImages: gatherImagesForQuery,
+    log: (level, message) => log(level, 'WEB', message),
+});
 
-function extractMainText(html, maxChars = 15000) {
-    const cleaned = scrubScripts(html)
-        .replace(/<(nav|header|footer|aside)\b[\s\S]*?<\/\1>/gi, ' ');
-    const text = stripTags(cleaned);
-    return text.length > maxChars ? text.substring(0, maxChars) + '\n[...truncated]' : text;
-}
-
-// Aggressively reduce an HTML page to readable article text for LLM
-// consumption. Strips the noise that bloats web_fetch/fact_check output and
-// that the model otherwise complains about: scripts, stylesheets, the entire
-// <head>, SVG icon path data, navigation/footer/cookie chrome, and forms.
-// Prefers a <main>/<article> region when the page marks one up, and preserves
-// paragraph breaks so the result reads as text rather than one giant line.
-function htmlToReadableText(html, maxChars = 15000) {
-    let h = String(html || '');
-
-    // The <head> is pure meta/link/script/style boilerplate — drop it whole.
-    h = h.replace(/<head\b[\s\S]*?<\/head>/gi, ' ');
-
-    // Scripts, styles, noscript, HTML comments.
-    h = scrubScripts(h);
-
-    // Non-textual and page-chrome elements (content included).
-    h = h
-        .replace(/<svg\b[\s\S]*?<\/svg>/gi, ' ')
-        .replace(/<math\b[\s\S]*?<\/math>/gi, ' ')
-        .replace(/<(nav|header|footer|aside|form|iframe|template|figure|button|select)\b[\s\S]*?<\/\1>/gi, ' ');
-
-    // Prefer the primary content region when the page declares one.
-    const mainMatch = h.match(/<(?:main|article)\b[^>]*>([\s\S]*?)<\/(?:main|article)>/i);
-    if (mainMatch && stripTags(mainMatch[1]).length > 200) h = mainMatch[1];
-
-    // Turn block-level boundaries into newlines before stripping tags so the
-    // text keeps paragraph/heading/list structure instead of collapsing.
-    h = h
-        .replace(/<br\b[^>]*\/?>/gi, '\n')
-        .replace(/<\/(p|div|section|article|h[1-6]|li|tr|ul|ol|table|blockquote)\s*>/gi, '\n');
-
-    let text = htmlDecode(h.replace(/<[^>]+>/g, ' '));
-
-    // Collapse runs of spaces and blank lines.
-    text = text
-        .replace(/[ \t\f\v]+/g, ' ')
-        .replace(/ *\n */g, '\n')
-        .replace(/\n{3,}/g, '\n\n')
-        .trim();
-
-    return text.length > maxChars ? text.substring(0, maxChars) + '\n[...truncated]' : text;
-}
-
-function scrapeHtml(html, { url = '', include = null } = {}) {
-    const sections = include && Array.isArray(include) && include.length > 0
-        ? new Set(include.map(s => String(s).toLowerCase()))
-        : null;
-    const want = (key) => !sections || sections.has(key);
-
-    const out = { url };
-    if (want('meta'))       out.meta     = extractMeta(html);
-    if (want('headings'))   out.headings = extractHeadings(html);
-    if (want('tables'))     out.tables   = extractTables(html);
-    if (want('links'))      out.links    = extractLinks(html, url);
-    if (want('images'))     out.images   = extractImages(html, url);
-    if (want('jsonld'))     out.jsonLd   = extractJsonLd(html);
-    if (want('text'))       out.text     = extractMainText(html);
-    return out;
-}
-
-async function fetchAndScrape(targetUrl, { include = null, maxBytes = 200000, onProgress = null, blockPrivate = false } = {}) {
-    const { statusCode, data } = await httpRequest(targetUrl, {
-        headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9',
-        },
-        maxBytes,
-        onProgress,
-        blockPrivate,
-    });
-    const scraped = scrapeHtml(data, { url: targetUrl, include });
-    scraped.status = statusCode;
-    return scraped;
-}
-
-// --- Web Fetch API (for LLM internet access via tool calls) ---
+// --- Web Fetch API ---
+// The native tools and this HTTP API use the same providers, limits and caches.
 async function handleWebFetchApi(req, res, reqId) {
     if (req.method !== 'POST') {
         jsonRes(res, 405, { error: 'Method not allowed' });
         return;
     }
-
     const body = await readJsonBody(req);
     const endpoint = req.url.replace('/api/web/', '').split('?')[0];
-
-    if (endpoint === 'fetch') {
-        const { url: targetUrl } = body;
-        if (!targetUrl) { jsonRes(res, 400, { error: 'url parameter required' }); return; }
-
-        log('INFO', 'WEB', `#${reqId} Fetching URL: ${targetUrl}`);
-
-        try {
-            const maxBytes = 50000;
-            const { statusCode, data, totalBytes } = await httpRequest(targetUrl, {
-                headers: {
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-                    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.7',
-                },
-                maxBytes,
-                blockPrivate: true,
-            });
-
-            let text = data
-                .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '')
-                .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
-                .replace(/<[^>]+>/g, ' ')
-                .replace(/\s{2,}/g, ' ')
-                .trim();
-
-            if (text.length > 15000) text = text.substring(0, 15000) + '\n[...truncated]';
-
-            const result = {
-                status: statusCode,
-                url: targetUrl,
-                title: (data.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1]?.trim() || '',
-                content: text,
-                truncated: totalBytes > maxBytes,
-            };
-
-            log('INFO', 'WEB', `#${reqId} Fetched ${targetUrl} (${result.status}, ${result.content.length} chars)`);
-            jsonRes(res, 200, result);
-        } catch (e) {
-            log('ERROR', 'WEB', `#${reqId} Fetch failed: ${e.message}`);
-            jsonRes(res, 200, { error: e.message, url: targetUrl, content: '' });
-        }
+    if (!['search', 'fetch', 'scrape'].includes(endpoint)) {
+        jsonRes(res, 404, { error: 'Unknown web API endpoint' });
         return;
     }
-
-    if (endpoint === 'search') {
-        const { query, include_images } = body;
-        if (!query) { jsonRes(res, 400, { error: 'query parameter required' }); return; }
-
-        log('INFO', 'WEB', `#${reqId} Web search: "${query}"`);
-
-        try {
-            const searchUrl = 'https://html.duckduckgo.com/html/';
-            const formBody = `q=${encodeURIComponent(query)}`;
-
-            const { data } = await httpRequest(searchUrl, {
-                method: 'POST',
-                headers: {
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-                    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                    'Accept-Language': 'en-US,en;q=0.9',
-                    'Content-Type': 'application/x-www-form-urlencoded',
-                    'Content-Length': Buffer.byteLength(formBody),
-                    'Referer': 'https://html.duckduckgo.com/',
-                    'Origin': 'https://html.duckduckgo.com',
-                },
-                body: formBody,
-            });
-
-            const results = [];
-            const resultRegex = /<a[^>]+class="result__a"[^>]+href="([^"]*)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?<a[^>]+class="result__snippet"[^>]*>([\s\S]*?)<\/a>/gi;
-            let match;
-            while ((match = resultRegex.exec(data)) !== null && results.length < 8) {
-                const href = decodeURIComponent((match[1].match(/uddg=([^&]*)/) || [])[1] || match[1]);
-                results.push({
-                    title: match[2].replace(/<[^>]+>/g, '').trim(),
-                    url: href,
-                    snippet: match[3].replace(/<[^>]+>/g, '').trim(),
-                });
-            }
-
-            let images = [];
-            if (include_images !== false) {
-                images = await gatherImagesForQuery(query, results, { maxImages: 6 });
-            }
-
-            log('INFO', 'WEB', `#${reqId} Search returned ${results.length} results, ${images.length} images`);
-            jsonRes(res, 200, { query, results, images });
-        } catch (e) {
-            log('ERROR', 'WEB', `#${reqId} Search failed: ${e.message}`);
-            jsonRes(res, 200, { query, results: [], images: [], error: e.message });
-        }
+    if (!(endpoint === 'search' ? body.query : body.url)) {
+        jsonRes(res, 400, { error: endpoint === 'search' ? 'query parameter required' : 'url parameter required' });
         return;
     }
-
-    if (endpoint === 'scrape') {
-        const { url: targetUrl, include, max_bytes } = body;
-        if (!targetUrl) { jsonRes(res, 400, { error: 'url parameter required' }); return; }
-
-        log('INFO', 'WEB', `#${reqId} Scraping URL: ${targetUrl}`);
-        try {
-            const scraped = await fetchAndScrape(targetUrl, {
-                include: Array.isArray(include) ? include : null,
-                maxBytes: Math.min(Math.max(parseInt(max_bytes, 10) || 200000, 10000), 1000000),
-                blockPrivate: true,
+    try {
+        const result = endpoint === 'search' ? await webResearch.search(body)
+            : endpoint === 'fetch' ? await webResearch.fetchPage(body)
+            : await webResearch.scrapePage(body.url, {
+                include: Array.isArray(body.include) ? body.include : null,
+                maxBytes: body.max_bytes, fresh: body.fresh === true, blockPrivate: true,
             });
-            log('INFO', 'WEB', `#${reqId} Scraped ${targetUrl} (${scraped.status}, ${scraped.tables?.length || 0} tables, ${scraped.headings?.length || 0} headings)`);
-            jsonRes(res, 200, scraped);
-        } catch (e) {
-            log('ERROR', 'WEB', `#${reqId} Scrape failed: ${e.message}`);
-            jsonRes(res, 200, { error: e.message, url: targetUrl });
-        }
-        return;
+        jsonRes(res, 200, result);
+    } catch (e) {
+        log('ERROR', 'WEB', `#${reqId} ${endpoint} failed: ${e.message}`);
+        jsonRes(res, 200, { error: e.message, ...(endpoint === 'search' ? { results: [], images: [] } : { content: '' }) });
     }
-
-    jsonRes(res, 404, { error: 'Unknown web API endpoint' });
 }
 
 // --- Shared State (tasks, notifications) ---
@@ -3532,8 +3019,8 @@ function notifyAgentFinished(agent) {
     const runtime = secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`;
     const ok = agent.status === 'completed';
     const head = ok
-        ? `✅ **Fertig:** ${agent.description} _(${runtime})_`
-        : `⚠️ **Abgebrochen:** ${agent.description} _(${runtime}, exit ${agent.exitCode ?? '–'})_`;
+        ? `✅ **Finished:** ${agent.description} _(${runtime})_`
+        : `⚠️ **Failed:** ${agent.description} _(${runtime}, exit ${agent.exitCode ?? '–'})_`;
     // Last few lines of output — enough to see the result (or the error)
     // without pasting a whole build log into the chat.
     const tail = collapseCarriageReturns(agent.output.slice(-8192))
@@ -3554,7 +3041,7 @@ function spawnBackgroundAgent(command, description, timeoutSecs = 300, cwd = nul
     const agentShellArg = isWin ? '/c' : '-c';
     const proc = require('child_process').spawn(agentShell, [agentShellArg, command], {
         cwd: cwd || WORKSPACE_DIR,
-        env: { ...process.env, AGENT_ID: agentId },
+        env: { ...childEnv(), AGENT_ID: agentId },
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: false,
         windowsHide: true,
@@ -4032,6 +3519,10 @@ async function handleToolExecApi(req, res, reqId) {
     // instead of freezing on one long tool call. The plain
     // /api/tools/execute endpoint keeps its original JSON behaviour.
     const streaming = req.url.startsWith('/api/tools/execute-stream');
+    // The client went away (Stop, a closed tab): calls that have not started yet
+    // do not start, and a running search or page fetch ends.
+    const requestAbort = new AbortController();
+    res.on('close', () => { if (!res.writableEnded) requestAbort.abort(); });
 
     let sseAlive = false;
     let heartbeatTimer = null;
@@ -4052,7 +3543,8 @@ async function handleToolExecApi(req, res, reqId) {
         // Initial flush so the client switches into streaming mode right away.
         try { res.write(': tricorder-tools-stream\n\n'); } catch {}
         sseAlive = true;
-        req.on('close', () => { sseAlive = false; if (heartbeatTimer) clearInterval(heartbeatTimer); });
+        // On the response: the request itself closes as soon as its body was read.
+        res.on('close', () => { sseAlive = false; if (heartbeatTimer) clearInterval(heartbeatTimer); });
     }
 
     log('INFO', 'TOOLS', `#${reqId} Executing ${tool_calls.length} tool call(s)${tool_calls.length > 1 ? ' in parallel' : ''}${streaming ? ' [stream]' : ''}`);
@@ -4184,121 +3676,11 @@ async function handleToolExecApi(req, res, reqId) {
             }
             switch (fnName) {
                 case 'web_search': {
-
-                    // Images are opt-in: only fetched on explicit include_images:true.
-                    const wantImages = args.include_images === true;
-                    const searchCacheKey = `search:${args.query}:${wantImages ? 1 : 0}`;
-                    const cachedSearch = webCacheGet(searchCacheKey);
-                    if (cachedSearch) {
-                        output = JSON.stringify({ ...cachedSearch, cached: true });
-                        break;
-                    }
-                    const searchUrl = 'https://html.duckduckgo.com/html/';
-                    const formBody = `q=${encodeURIComponent(args.query)}`;
-                    const { data } = await httpRequest(searchUrl, {
-                        method: 'POST',
-                        headers: {
-                            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                            'Content-Type': 'application/x-www-form-urlencoded',
-                            'Content-Length': Buffer.byteLength(formBody),
-                            'Referer': 'https://html.duckduckgo.com/',
-                            'Origin': 'https://html.duckduckgo.com',
-                        },
-                        body: formBody,
-                    });
-                    const searchResults = [];
-                    const resultRegex = /<a[^>]+class="result__a"[^>]+href="([^"]*)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?<a[^>]+class="result__snippet"[^>]*>([\s\S]*?)<\/a>/gi;
-                    let match;
-                    while ((match = resultRegex.exec(data)) !== null && searchResults.length < 8) {
-                        const href = decodeURIComponent((match[1].match(/uddg=([^&]*)/) || [])[1] || match[1]);
-                        searchResults.push({
-                            title: match[2].replace(/<[^>]+>/g, '').trim(),
-                            url: href,
-                            snippet: match[3].replace(/<[^>]+>/g, '').trim(),
-                        });
-                    }
-
-                    // Enrich with images from DuckDuckGo + Wikipedia + OpenGraph.
-                    // Every image URL is proxied through /api/img-proxy so the LLM
-                    // can embed them as ![title](url) without hotlink breakage.
-                    // Opt IN by setting include_images:true (default is text-only —
-                    // the image pipeline costs several extra network round-trips).
-                    let images = [];
-                    if (wantImages) {
-                        try {
-                            images = await gatherImagesForQuery(args.query, searchResults, { maxImages: 6 });
-                        } catch (err) {
-                            log('DEBUG', 'TOOLS', `#${reqId} image search failed: ${err.message}`);
-                        }
-                    }
-
-                    // Keep the payload comfortably under the client's 12k-per-tool
-                    // cap (capToolResults in js/llm.js). The images array —
-                    // long proxied URLs — serialises AFTER the text results, so
-                    // an oversized payload was truncated exactly where the image
-                    // URLs live and the model never saw them. Slim both parts:
-                    // trim snippets/titles and send only the fields the model
-                    // actually embeds (title + image + source).
-                    const payload = {
-                        query: args.query,
-                        // Hint so the LLM knows how to render images inline
-                        image_usage: images.length > 0
-                            ? 'Render 1-3 relevant images inline with ![title](image) markdown using the image field from each entry.'
-                            : undefined,
-                        // Explicit warning on zero hits so the model doesn't
-                        // mistake a rate-limited/blocked backend for "no info".
-                        warning: searchResults.length === 0
-                            ? 'No results — the search backend may be rate-limiting or the query too narrow. Try different terms.'
-                            : undefined,
-                        results: searchResults.map(r => ({
-                            title: (r.title || '').substring(0, 120),
-                            url: r.url,
-                            snippet: (r.snippet || '').substring(0, 220),
-                        })),
-                        images: images.slice(0, 4).map(im => ({
-                            title: (im.title || '').substring(0, 80),
-                            image: im.image,
-                            source: (im.source || '').substring(0, 160),
-                        })),
-                    };
-                    output = JSON.stringify(payload);
-                    // Hard ceiling: if still too large, drop trailing images —
-                    // a smaller complete list beats a truncated unparseable one.
-                    while (output.length > 11000 && payload.images.length > 0) {
-                        payload.images.pop();
-                        if (payload.images.length === 0) delete payload.image_usage;
-                        output = JSON.stringify(payload);
-                    }
-                    // Cache only successful (non-empty) searches.
-                    if (searchResults.length > 0) webCacheSet(searchCacheKey, payload);
+                    output = JSON.stringify(await webResearch.search({ ...args, __signal: requestAbort.signal }));
                     break;
                 }
                 case 'web_fetch': {
-                    const fetchCacheKey = `fetch:${args.url}`;
-                    const cachedFetch = webCacheGet(fetchCacheKey);
-                    if (cachedFetch) {
-                        output = JSON.stringify({ ...cachedFetch, cached: true });
-                        break;
-                    }
-                    const { data, statusCode } = await httpRequest(args.url, {
-                        headers: {
-                            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.7',
-                        },
-                        // Heavy pages bury the article below ~50KB of <head>/nav
-                        // boilerplate; fetch enough to reach real content. The
-                        // extractor below keeps the returned text small.
-                        maxBytes: 250000,
-                        onProgress: args.__progress,
-                        blockPrivate: true,
-                    });
-                    const text = htmlToReadableText(data, 15000);
-                    const rawTitle = (data.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1];
-                    const title = rawTitle ? stripTags(rawTitle) : '';
-                    const fetchPayload = { url: args.url, status: statusCode, title, content: text };
-                    if (statusCode < 400) webCacheSet(fetchCacheKey, fetchPayload);
-                    output = JSON.stringify(fetchPayload);
+                    output = JSON.stringify(await webResearch.fetchPage({ ...args, __signal: requestAbort.signal }));
                     break;
                 }
                 case 'fact_check': {
@@ -4355,27 +3737,14 @@ async function handleToolExecApi(req, res, reqId) {
                         if (fcContext) fcQueries.push(`${fcContext} ${fcWords.split(' ').slice(0, 3).join(' ')} criticism analysis`);
                     }
 
-                    // Phase 1: Multi-source search
+                    // Phase 1: Multi-source search. Through web_search's provider,
+                    // spacing and cache: scraping DuckDuckGo here bypassed the
+                    // spacing and walked bursts into its bot check.
                     const fcSearches = [];
                     const fcAllResults = [];
                     for (const q of fcQueries.slice(0, fcConfig.maxSearches)) {
                         try {
-                            const formBody = `q=${encodeURIComponent(q)}`;
-                            const { data: searchData } = await httpRequest('https://html.duckduckgo.com/html/', {
-                                method: 'POST', headers: {
-                                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                                    'Content-Type': 'application/x-www-form-urlencoded',
-                                    'Content-Length': Buffer.byteLength(formBody).toString(),
-                                    'Referer': 'https://html.duckduckgo.com/', 'Origin': 'https://html.duckduckgo.com',
-                                }, body: formBody,
-                            });
-                            const results = [];
-                            const rr = /<a[^>]+class="result__a"[^>]+href="([^"]*)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?<a[^>]+class="result__snippet"[^>]*>([\s\S]*?)<\/a>/gi;
-                            let m;
-                            while ((m = rr.exec(searchData)) !== null && results.length < 8) {
-                                const href = decodeURIComponent((m[1].match(/uddg=([^&]*)/) || [])[1] || m[1]);
-                                results.push({ title: m[2].replace(/<[^>]+>/g, '').trim(), url: href, snippet: m[3].replace(/<[^>]+>/g, '').trim() });
-                            }
+                            const { results } = await webResearch.search({ query: q, __signal: requestAbort.signal });
                             fcSearches.push({ query: q, resultCount: results.length });
                             fcAllResults.push(...results);
                         } catch (err) { fcSearches.push({ query: q, error: err.message }); }
@@ -4481,20 +3850,13 @@ async function handleToolExecApi(req, res, reqId) {
                         fcDevil = { counterEvidence: [], debunkAttempts: 0 };
                         const counterQ = `${fcClaim.split(/\s+/).filter(w => w.length > 3).slice(0, 4).join(' ')} false wrong incorrect misleading`;
                         try {
-                            const counterForm = `q=${encodeURIComponent(counterQ)}`;
-                            const { data: counterData } = await httpRequest('https://html.duckduckgo.com/html/', {
-                                method: 'POST', headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36', 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength(counterForm).toString(), 'Referer': 'https://html.duckduckgo.com/', 'Origin': 'https://html.duckduckgo.com' }, body: counterForm,
-                            });
+                            const { results: counterFound } = await webResearch.search({ query: counterQ, __signal: requestAbort.signal });
                             fcDevil.debunkAttempts = 1;
-                            const counterResults = [];
-                            const crr = /<a[^>]+class="result__a"[^>]+href="([^"]*)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?<a[^>]+class="result__snippet"[^>]*>([\s\S]*?)<\/a>/gi;
-                            let cm; while ((cm = crr.exec(counterData)) !== null && counterResults.length < 3) {
-                                counterResults.push({ url: decodeURIComponent((cm[1].match(/uddg=([^&]*)/) || [])[1] || cm[1]), title: cm[2].replace(/<[^>]+>/g, '').trim() });
-                            }
+                            const counterResults = counterFound.slice(0, 3).map(r => ({ url: r.url, title: r.title }));
                             fcSearches.push({ query: counterQ, resultCount: counterResults.length, type: 'devils_advocate' });
                             for (const csrc of counterResults.slice(0, 2)) {
                                 try {
-                                    const { data: cpage } = await httpRequest(csrc.url, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }, maxBytes: 50000 });
+                                    const { data: cpage } = await httpRequest(csrc.url, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }, maxBytes: 50000, blockPrivate: true });
                                     let ctxt = cpage.replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '').replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '').replace(/<[^>]+>/g, ' ').replace(/\s{2,}/g, ' ').trim();
                                     if (ctxt.length > 15000) ctxt = ctxt.substring(0, 15000);
                                     const clWords = fcClaim.toLowerCase().split(/\s+/).filter(w => w.length > 3);
@@ -4585,7 +3947,8 @@ async function handleToolExecApi(req, res, reqId) {
                     break;
                 }
                 case 'read_document': {
-                    const filePath = path.resolve(args.path);
+                    const filePath = sanitizePath(args.path);
+                    if (!filePath) throw new Error('Access denied: path outside allowed directories');
                     const ext = path.extname(filePath).toLowerCase();
                     if (!fileExtractMod || !fileExtractMod.canExtract(ext)) {
                         output = JSON.stringify({ error: `Unsupported file type: ${ext}` });
@@ -4600,14 +3963,16 @@ async function handleToolExecApi(req, res, reqId) {
                     break;
                 }
                 case 'list_archive': {
-                    const filePath = path.resolve(args.path);
+                    const filePath = sanitizePath(args.path);
+                    if (!filePath) throw new Error('Access denied: path outside allowed directories');
                     const buffer = fs.readFileSync(filePath);
                     const entries = fileExtractMod.listZipContents(buffer);
                     output = JSON.stringify({ path: filePath, entries });
                     break;
                 }
                 case 'extract_archive_file': {
-                    const filePath = path.resolve(args.path);
+                    const filePath = sanitizePath(args.path);
+                    if (!filePath) throw new Error('Access denied: path outside allowed directories');
                     const buffer = fs.readFileSync(filePath);
                     const text = fileExtractMod.readZipTextEntry(buffer, args.entry);
                     output = JSON.stringify({ entry: args.entry, text: text.length > 50000 ? text.substring(0, 50000) + '\n\n[...truncated]' : text });
@@ -4642,21 +4007,26 @@ async function handleToolExecApi(req, res, reqId) {
                     break;
                 }
                 case 'run_command': {
-                    if (!SHELL_ENABLED) throw new Error('Shell access is disabled on this server (SHELL_ENABLED=false).');
                     const cmd = (args.command || '').trim();
                     if (!cmd) throw new Error('command parameter required');
-                    if (!isCommandAllowed(cmd)) {
-                        const base = cmd.split(/\s+/)[0];
-                        throw new Error(`Command "${base}" is not allowed. Allowed: ${[...ALLOWED_COMMANDS].sort().join(', ')}`);
-                    }
+                    const problem = commandProblem(cmd);
+                    if (problem) throw new Error(problem);
+                    // A script or shell syntax runs through the shell as one
+                    // argument; an ordinary command line runs as it is.
+                    const wrap = shellWrapPlan(cmd);
                     // Cap raised from 30s to 5min: output now streams live to
                     // the operator (progress bars, build logs), so a longer
                     // command is watchable instead of a frozen badge.
-                    const timeout = Math.min(parseInt(args.timeout, 10) || 15000, 300000);
+                    // Other tools take seconds, so a model that passes 60 here
+                    // means a minute. As milliseconds it would kill the command
+                    // at once with an error that reads like a hang.
+                    let timeout = parseInt(args.timeout, 10) || 15000;
+                    if (timeout > 0 && timeout < 1000) timeout *= 1000;
+                    timeout = Math.min(Math.max(timeout, 1000), 300000);
                     const cmdCwd = args.cwd ? sanitizePath(args.cwd) : WORKSPACE_DIR;
                     if (args.cwd && !cmdCwd) throw new Error('Access denied: cwd outside allowed directories');
-                    const cmdResult = await runCommandStreaming(cmd, { timeout, cwd: cmdCwd, onProgress: args.__progress });
-                    output = JSON.stringify({ ok: cmdResult.ok, command: cmd, cwd: cmdCwd, output: cmdResult.output, exitCode: cmdResult.exitCode });
+                    const cmdResult = await runCommandStreaming(wrap ? wrap.argv : cmd, { timeout, cwd: cmdCwd, onProgress: args.__progress });
+                    output = JSON.stringify({ ok: cmdResult.ok, command: cmd, ...(wrap ? { ran_via: `${wrap.shell} (${wrap.reason})` } : {}), cwd: cmdCwd, output: cmdResult.output, exitCode: cmdResult.exitCode });
                     break;
                 }
                 case 'read_file': {
@@ -4764,10 +4134,8 @@ async function handleToolExecApi(req, res, reqId) {
                     // Shell-command tasks go through the same allowlist as
                     // run_command — otherwise create_task would be a trivial
                     // bypass (the scheduler exec()s task.command later).
-                    if (args.command && !isCommandAllowed(String(args.command))) {
-                        const base = String(args.command).trim().split(/\s+/)[0];
-                        throw new Error(`Task command "${base}" is not allowed. Allowed: ${[...ALLOWED_COMMANDS].sort().join(', ')}`);
-                    }
+                    const problem = args.command ? commandProblem(args.command) : null;
+                    if (problem) throw new Error(`Task command refused. ${problem}`);
                     const task = {
                         id: generateTaskId(),
                         name: args.name,
@@ -4859,11 +4227,9 @@ async function handleToolExecApi(req, res, reqId) {
                 case 'scrape_url': {
                     if (!args.url) throw new Error('url is required');
                     const include = Array.isArray(args.include) ? args.include : null;
-                    const scraped = await fetchAndScrape(args.url, {
-                        include,
-                        maxBytes: Math.min(Math.max(parseInt(args.max_bytes, 10) || 300000, 10000), 1000000),
-                        onProgress: args.__progress,
-                        blockPrivate: true,
+                    const scraped = await webResearch.scrapePage(args.url, {
+                        include, maxBytes: args.max_bytes, fresh: args.fresh === true,
+                        onProgress: args.__progress, blockPrivate: true, signal: requestAbort.signal,
                     });
                     output = JSON.stringify(scraped);
                     break;
@@ -4881,18 +4247,10 @@ async function handleToolExecApi(req, res, reqId) {
                     if (stat.isDirectory()) throw new Error('Path is a directory, not a file');
                     if (stat.size > 5 * 1024 * 1024) throw new Error('File too large for edit (max 5 MB)');
                     const original = await fs.promises.readFile(filePath, 'utf8');
-                    let occurrences = 0;
-                    let idx = 0;
-                    while ((idx = original.indexOf(args.old_string, idx)) !== -1) { occurrences++; idx += args.old_string.length; }
-                    if (occurrences === 0) throw new Error('old_string not found in file');
-                    if (!args.replace_all && occurrences > 1) {
-                        throw new Error(`old_string appears ${occurrences} times; provide more context to make it unique, or set replace_all=true`);
-                    }
-                    const updated = args.replace_all
-                        ? original.split(args.old_string).join(args.new_string)
-                        : original.replace(args.old_string, args.new_string);
-                    await fs.promises.writeFile(filePath, updated, 'utf8');
-                    output = JSON.stringify({ ok: true, path: filePath, replacements: args.replace_all ? occurrences : 1, ...(editNotice ? { notice: editNotice } : {}) });
+                    const edit = applyEdit(original, args.old_string, args.new_string, args.replace_all === true);
+                    await fs.promises.writeFile(filePath, edit.text, 'utf8');
+                    const notice = [edit.note, editNotice].filter(Boolean).join(' ');
+                    output = JSON.stringify({ ok: true, path: filePath, replacements: edit.replacements, ...(notice ? { notice } : {}) });
                     break;
                 }
                 case 'glob': {
@@ -5033,16 +4391,16 @@ async function handleToolExecApi(req, res, reqId) {
                 case 'agent_spawn': {
                     if (!args.command) throw new Error('command is required');
                     if (!args.description) throw new Error('description is required');
-                    if (!isCommandAllowed(args.command)) {
-                        const base = args.command.split(/\s+/)[0];
-                        throw new Error(`Command "${base}" is not allowed. Allowed: ${[...ALLOWED_COMMANDS].sort().join(', ')}`);
-                    }
+                    const problem = commandProblem(args.command);
+                    if (problem) throw new Error(problem);
+                    const agentCwd = args.cwd ? sanitizePath(args.cwd) : WORKSPACE_DIR;
+                    if (!agentCwd) throw new Error('Access denied: cwd outside allowed directories');
                     const notifyWhenDone = args.notify_when_done !== false;
                     const agent = spawnBackgroundAgent(
                         args.command,
                         args.description,
                         parseInt(args.timeout, 10) || 300,
-                        args.cwd,
+                        agentCwd,
                         { notifyWhenDone }
                     );
                     output = JSON.stringify({
@@ -5206,13 +4564,14 @@ async function handleToolExecApi(req, res, reqId) {
                     output = JSON.stringify({ ok: true, planMode: false });
                     break;
                 }
-                case 'ask_user': {
-                    if (!args.question) throw new Error('question is required');
+                // In the browser these two never get here: js/llm.js shows a card
+                // and waits for the click. A call that does arrive comes from a
+                // run nobody is watching.
+                case 'ask_user':
+                case 'ask_user_question': {
                     output = JSON.stringify({
-                        _prompt: true,
-                        question: args.question,
-                        choices: Array.isArray(args.choices) ? args.choices : null,
-                        note: 'Display this question to the operator in your next message and stop producing tool calls. Wait for the operator to reply before continuing.'
+                        answered: false,
+                        note: 'Nobody is there to answer. Decide yourself, take the most sensible reading, and say in your answer which assumption you made.',
                     });
                     break;
                 }
@@ -5312,6 +4671,7 @@ async function handleToolExecApi(req, res, reqId) {
     // resolves with a structured error result — the request itself survives.
     async function executeGuarded(tc, index) {
         const fnName = tc.function?.name || tc.name || 'unknown';
+        if (requestAbort.signal.aborted) return { tool_call_id: tc.id, output: JSON.stringify({ error: 'Cancelled before execution', code: 'ABORTED' }) };
         const budget = LONG_RUNNING_TOOL_RE.test(fnName) ? TOOL_LONG_TIMEOUT_MS : TOOL_TIMEOUT_MS;
         let timer;
         const timeoutResult = new Promise((resolve) => {
@@ -5326,7 +4686,7 @@ async function handleToolExecApi(req, res, reqId) {
                     elapsedMs: budget,
                     error: `Tool timed out after ${Math.round(budget / 1000)}s`,
                 });
-                resolve({ tool_call_id: tc.id, output: JSON.stringify({ error: `Tool timed out after ${Math.round(budget / 1000)}s`, code: 'TIMEOUT' }) });
+                resolve({ tool_call_id: tc.id, output: JSON.stringify({ error: `Tool timed out after ${Math.round(budget / 1000)}s. It may still be running; verify the outcome before repeating an operation.`, code: 'TIMEOUT' }) });
             }, budget);
         });
         try {
@@ -6006,17 +5366,20 @@ function loadNativeToolDefs() {
     const shim = { register(arr) { if (Array.isArray(arr)) collected.push(...arr); } };
     try {
         for (const f of fs.readdirSync(dir)) {
-            if (!f.endsWith('.js') || f === 'registry.js' || f === 'tool-index.js') continue;
+            if (!f.endsWith('.js') || f === 'registry.js' || f === 'tool-index.js' || f === 'tool-call-parse.js') continue;
             try {
                 const code = fs.readFileSync(path.join(dir, f), 'utf8');
                 new Function('TricorderNativeTools', code)(shim);
-            } catch (e) { log('DEBUG', 'WA-AI', `tool defs ${f}: ${e.message}`); }
+            } catch (e) { log('DEBUG', 'TOOLS', `tool defs ${f}: ${e.message}`); }
         }
-    } catch (e) { log('WARN', 'WA-AI', `could not load tool defs: ${e.message}`); }
+    } catch (e) { log('WARN', 'TOOLS', `could not load tool defs: ${e.message}`); }
     _nativeToolDefs = collected;
     log('INFO', 'TOOLS', `Loaded ${collected.length} native tool definitions for the server-side agent`);
     return collected;
 }
+
+// The tools of a run nobody is watching: no questions, because nobody answers.
+const unattendedToolDefs = () => loadNativeToolDefs().filter(d => !/^ask_user/.test(d.function?.name || ''));
 
 // Execute tool calls through the existing server-side executor (reuses the full
 // switch in handleToolExecApi) via an internal loopback call.
@@ -6108,70 +5471,13 @@ function stripReasoning(text) {
 // runs. Pull it out so the agent loop can execute it like a real tool call, and
 // strip it from the visible reply. Returns { toolCalls, text } where text has
 // every recognised call removed. Only blocks we can actually parse are stripped.
-function parseTextToolCalls(content) {
-    const text = String(content || '');
-    if (!/<tool_call|<function\s*=/i.test(text)) return { toolCalls: [], text };
-    const calls = [];
-
-    const pushCall = (name, args) => {
-        if (!name) return false;
-        calls.push({
-            id: `txt_${Date.now().toString(36)}_${calls.length}`,
-            type: 'function',
-            function: {
-                name: String(name).trim(),
-                arguments: typeof args === 'string' ? args : JSON.stringify(args || {}),
-            },
-        });
-        return true;
-    };
-
-    // Turn one inner blob into a tool call. Prefer the explicit <function=…> tag
-    // form (its <parameter> values can legitimately contain { } that aren't
-    // JSON, e.g. a Python f-string); otherwise fall back to a
-    // {"name":…,"arguments":…} JSON object.
-    const parseInner = (blob) => {
-        const s = String(blob);
-        const fn = s.match(/<function\s*=\s*([^>\s]+)\s*>/i);
-        if (fn) {
-            const args = {};
-            const re = /<parameter\s*=\s*([^>\s]+)\s*>([\s\S]*?)<\/parameter\s*>/gi;
-            let pm;
-            while ((pm = re.exec(s)) !== null) {
-                let v = pm[2].trim();
-                if (/^-?\d+$/.test(v)) v = parseInt(v, 10);
-                else if (/^-?\d*\.\d+$/.test(v)) v = parseFloat(v);
-                else if (v === 'true' || v === 'false') v = (v === 'true');
-                else if (/^[[{]/.test(v)) { try { v = JSON.parse(v); } catch { /* keep raw string */ } }
-                args[pm[1].trim()] = v;
-            }
-            return pushCall(fn[1], args);
-        }
-        const j = s.match(/\{[\s\S]*\}/);
-        if (j) {
-            try {
-                const obj = JSON.parse(j[0]);
-                const name = obj.name || obj.function?.name || obj.tool || obj.tool_name;
-                let a = obj.arguments ?? obj.parameters ?? obj.args ?? {};
-                if (typeof a === 'string') { try { a = JSON.parse(a); } catch { /* keep string */ } }
-                return pushCall(name, a);
-            } catch { /* not JSON — give up on this block */ }
-        }
-        return false;
-    };
-
-    let cleaned = text;
-    // <tool_call> … </tool_call> (closed first, then a tolerant unclosed variant
-    // for truncated output that dropped the closing tag).
-    cleaned = cleaned.replace(/<tool_call>\s*([\s\S]*?)\s*<\/tool_call\s*>/gi, (m, inner) => parseInner(inner) ? '' : m);
-    cleaned = cleaned.replace(/<tool_call>\s*([\s\S]*?)\s*$/i, (m, inner) => parseInner(inner) ? '' : m);
-    // Bare <function=…>…</function> with no <tool_call> wrapper (closed + unclosed).
-    cleaned = cleaned.replace(/<function\s*=\s*[^>]+>[\s\S]*?<\/function\s*>/gi, (m) => parseInner(m) ? '' : m);
-    cleaned = cleaned.replace(/<function\s*=\s*[^>]+>[\s\S]*$/i, (m) => parseInner(m) ? '' : m);
-
-    cleaned = cleaned.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-    return { toolCalls: calls, text: cleaned };
-}
+// Shared with the browser client (js/llm-tools/tool-call-parse.js) — one
+// parser for both entry paths, so interactive chat and the background loops
+// can never drift apart on which textual calls they recover.
+const parseTextToolCalls = (content) => {
+    const parsed = parseToolCallText(content);
+    return { ...parsed, text: parsed.text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim() };
+};
 
 // Server-side LLM call against the configured OpenAI-compatible backend
 // (LM_STUDIO_URL).
@@ -6580,7 +5886,7 @@ const SMART_TASK_SYSTEM = "You are Tricorder Agent, carrying out a scheduled tas
 // and return the final text. Falls back to a tool-less completion if the
 // backend rejects the `tools` parameter.
 async function runSmartAgent(prompt, { system = SMART_TASK_SYSTEM, useTools = true, maxTokens = 2000, maxSteps = 6 } = {}) {
-    const tools = useTools ? loadNativeToolDefs() : null;
+    const tools = useTools ? unattendedToolDefs() : null;
     const haveTools = !!(tools && tools.length);
     const work = [{ role: 'system', content: system }, { role: 'user', content: prompt }];
     let finalText = '';
@@ -6599,9 +5905,12 @@ async function runSmartAgent(prompt, { system = SMART_TASK_SYSTEM, useTools = tr
         const toolCalls = msg.tool_calls || [];
         if (toolCalls.length) {
             work.push({ role: 'assistant', content: msg.content || '', tool_calls: toolCalls });
+            // Nobody is watching this run: what deletes, kills or formats waits.
+            const { run, held } = withhold(toolCalls);
             let results = [];
-            try { results = await executeToolCallsInternal(toolCalls); }
+            try { if (run.length) results = await executeToolCallsInternal(run); }
             catch (e) { log('WARN', 'SMART', `tool exec failed: ${e.message}`); }
+            results = [...results, ...held];
             const byId = new Map(results.map(r => [r.tool_call_id, r.output]));
             for (const tc of toolCalls) work.push({ role: 'tool', tool_call_id: tc.id, content: byId.get(tc.id) ?? JSON.stringify({ error: 'no result' }) });
             continue;
@@ -6701,7 +6010,7 @@ function sanitizeBackgroundMessages(messages) {
 // the LLM calls through the local /llm proxy so they hit the same backend the
 // browser was using (the configured LM Studio URL).
 async function runBackgroundAgentContinuation(messages, { model, lmHeaders, signal, maxSteps = 8, maxTokens = 4000 } = {}) {
-    const tools = loadNativeToolDefs();
+    const tools = unattendedToolDefs();
     const haveTools = !!(tools && tools.length);
     const baseUrl = `http://127.0.0.1:${PORT}/llm`;
     const headers = { 'X-Internal-Token': INTERNAL_TOKEN, ...(lmHeaders || {}) };
@@ -6729,9 +6038,12 @@ async function runBackgroundAgentContinuation(messages, { model, lmHeaders, sign
         const toolCalls = msg.tool_calls || [];
         if (toolCalls.length) {
             work.push({ role: 'assistant', content: msg.content || '', tool_calls: toolCalls });
+            // Nobody is watching this run: what deletes, kills or formats waits.
+            const { run, held } = withhold(toolCalls);
             let results = [];
-            try { results = await executeToolCallsInternal(toolCalls); }
+            try { if (run.length) results = await executeToolCallsInternal(run); }
             catch (e) { log('WARN', 'BG-AGENT', `tool exec failed: ${e.message}`); }
+            results = [...results, ...held];
             if (signal?.aborted) break;
             const byId = new Map(results.map(r => [r.tool_call_id, r.output]));
             for (const tc of toolCalls) work.push({ role: 'tool', tool_call_id: tc.id, content: byId.get(tc.id) ?? JSON.stringify({ error: 'no result' }) });
@@ -6836,7 +6148,7 @@ async function handleBackgroundAgentApi(req, res, reqId) {
             const secs = Math.round(run.durationMs / 1000);
             // Keep the notification SHORT — the full result waits in the in-app
             // panel (one tap away on reopen), so we don't also notify.
-            const shortMsg = `✅ Hintergrund-Task fertig: "${title}" (${secs}s). In Tricorder öffnen für das Ergebnis.`;
+            const shortMsg = `✅ Background task finished: "${title}" (${secs}s). Open Tricorder for the result.`;
             await deliverTaskOutput(
                 { id: run.id, name: title, actionConfig: { delivery } },
                 shortMsg, { subject: `✅ ${title}` },
@@ -6859,7 +6171,7 @@ async function handleBackgroundAgentApi(req, res, reqId) {
                 try {
                     notifications.push({
                         id: generateNotifId(),
-                        message: `⚠️ Hintergrund-Task "${title}" fehlgeschlagen: ${e.message}`,
+                        message: `⚠️ Background task "${title}" failed: ${e.message}`,
                         status: 'triggered', triggerAt: null, recurring: false, intervalMs: null,
                         createdAt: new Date().toISOString(), triggeredAt: new Date().toISOString(),
                         source: 'background-agent', title,
@@ -6983,16 +6295,20 @@ function executeTask(task) {
         // Defense-in-depth: re-check the allowlist at execution time. Tasks
         // may have been persisted by an older version (or the file edited by
         // hand), so creation-time validation alone is not enough.
-        if (!isCommandAllowed(task.command)) {
+        const problem = commandProblem(task.command);
+        if (problem) {
             task.status = 'failed';
-            task.result = { error: 'Task command is not allowed by the command allowlist — refused to execute.' };
-            log('WARN', 'TASKS', `Task "${task.name}" (${task.id}) blocked: command not in allowlist`);
+            task.result = { error: `Refused to execute: ${problem}` };
+            log('WARN', 'TASKS', `Task "${task.name}" (${task.id}) blocked by the command rules`);
             _rescheduleTask(task);
             return;
         }
         // windowsHide:true prevents a cmd.exe window from flashing on Windows
         // every time a scheduled task fires.
-        exec(task.command, { timeout: 30000, windowsHide: true }, (err, stdout, stderr) => {
+        const wrap = shellWrapPlan(task.command);
+        const runOptions = { timeout: 30000, cwd: WORKSPACE_DIR, env: childEnv(), windowsHide: true };
+        const run = (done) => (wrap ? execFile(wrap.argv[0], wrap.argv.slice(1), runOptions, done) : exec(task.command, runOptions, done));
+        run((err, stdout, stderr) => {
             if (err) {
                 task.status = 'failed';
                 task.result = { error: err.message, stderr: (stderr || '').substring(0, 1000) };
@@ -7060,10 +6376,8 @@ async function handleTasksApi(req, res, reqId) {
         const action = VALID_TASK_ACTIONS.includes(body.action) ? body.action : null;
 
         // Same allowlist as run_command — a task command is exec()'d later.
-        if (body.command && !isCommandAllowed(String(body.command))) {
-            jsonRes(res, 400, { error: `Task command is not allowed. Allowed commands: ${[...ALLOWED_COMMANDS].sort().join(', ')}` });
-            return;
-        }
+        const problem = body.command ? commandProblem(body.command) : null;
+        if (problem) { jsonRes(res, 400, { error: `Task command refused. ${problem}` }); return; }
 
         const task = {
             id: generateTaskId(),
@@ -7107,10 +6421,8 @@ async function handleTasksApi(req, res, reqId) {
         if (body.schedule !== undefined) task.schedule = body.schedule || null;
         if (body.command !== undefined) {
             // Same allowlist as run_command — a task command is exec()'d later.
-            if (body.command && !isCommandAllowed(String(body.command))) {
-                jsonRes(res, 400, { error: `Task command is not allowed. Allowed commands: ${[...ALLOWED_COMMANDS].sort().join(', ')}` });
-                return;
-            }
+            const problem = body.command ? commandProblem(body.command) : null;
+            if (problem) { jsonRes(res, 400, { error: `Task command refused. ${problem}` }); return; }
             task.command = body.command || null;
         }
         if (body.action !== undefined) {
@@ -7444,7 +6756,7 @@ async function handleSetupApi(req, res, reqId) {
 // client connection. Forwards each backend `data:` payload verbatim (the browser
 // keeps its existing SSE/tool-call parser); "[DONE]" is swallowed because the
 // manager emits its own terminal `end` frame on stream end.
-function forwardChatCompletion(routing, body, { signal, onData, onDone, onError }) {
+function forwardChatCompletion(routing, body, { signal, onData, onDone, onError }, _holdRetry = { since: Date.now() }) {
     const customTarget = routing.lmTarget;
     const baseUrl = (customTarget || LLM_TARGET).replace(/\/+$/, '');
     const targetUrl = new URL(baseUrl + '/v1/chat/completions');
@@ -7459,7 +6771,7 @@ function forwardChatCompletion(routing, body, { signal, onData, onDone, onError 
         'Content-Length': Buffer.byteLength(bodyStr),
         'Accept-Encoding': 'identity',   // never gzip an SSE body (kills token streaming)
     };
-    if (LM_STUDIO_API_KEY) headers['Authorization'] = `Bearer ${LM_STUDIO_API_KEY}`;
+    if (LM_STUDIO_API_KEY && isConfiguredBackend(targetUrl)) headers['Authorization'] = `Bearer ${LM_STUDIO_API_KEY}`;
 
     const req = transport.request({
         method: 'POST', hostname: targetUrl.hostname,
@@ -7473,12 +6785,35 @@ function forwardChatCompletion(routing, body, { signal, onData, onDone, onError 
         if (upstream.statusCode >= 400) {
             let err = '';
             upstream.on('data', c => { if (err.length < 2048) err += c; });
-            upstream.on('end', () => onError(new Error(`LLM ${upstream.statusCode}: ${String(err).slice(0, 300)}`)));
+            upstream.on('end', () => {
+                // A 503 with Retry-After is a deliberate hold (a gateway
+                // swapping models, a server still loading its weights) that
+                // says when to come back. Finalizing 'error' on the first one
+                // failed the turn instantly for a wait of a few seconds.
+                // Retry on the server's cadence, bounded.
+                const retryAfterSec = parseInt(upstream.headers['retry-after'], 10) || 0;
+                if (upstream.statusCode === 503 && retryAfterSec > 0
+                    && !(signal && signal.aborted)
+                    && Date.now() - _holdRetry.since < 180000) {
+                    const waitMs = Math.min(retryAfterSec * 1000, 30000);
+                    log('INFO', 'DURABLE', `upstream 503 (hold): retrying in ${Math.round(waitMs / 1000)}s — ${String(err).slice(0, 120)}`);
+                    setTimeout(() => {
+                        if (signal && signal.aborted) { onError(new Error('aborted during backend hold')); return; }
+                        forwardChatCompletion(routing, body, { signal, onData, onDone, onError }, _holdRetry);
+                    }, waitMs);
+                    return;
+                }
+                onError(new Error(`LLM ${upstream.statusCode}: ${String(err).slice(0, 300)}`));
+            });
             return;
         }
         let buf = '';
+        // A multi-byte character can straddle two TCP chunks. Decoding each
+        // chunk on its own turned both halves into U+FFFD; the decoder holds
+        // the incomplete bytes back until the rest arrives.
+        const utf8 = new StringDecoder('utf8');
         upstream.on('data', (chunk) => {
-            buf += chunk.toString('utf8');
+            buf += utf8.write(chunk);
             let nl;
             while ((nl = buf.indexOf('\n')) !== -1) {
                 const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
@@ -7521,16 +6856,15 @@ function appFileExists(rawUrl) {
     // Same mapping serveStatic uses, so '/' counts as the app's own entry point.
     const rel = decoded === '/' ? '/index.html' : decoded;
     const resolved = path.resolve(path.join(__dirname, rel));
-    if (!resolved.startsWith(path.resolve(__dirname))) return false;
+    if (!isStaticFile(resolved)) return false;
     try { return fs.statSync(resolved).isFile(); } catch { return false; }
 }
 
 const server = http.createServer(async (req, res) => {
     const reqId = getRequestId();
     const startTime = Date.now();
-    const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
 
-    log('INFO', 'HTTP', `#${reqId} ${req.method} ${req.url} from ${clientIp}`, {
+    log('INFO', 'HTTP', `#${reqId} ${req.method} ${req.url} from ${clientIp(req)}`, {
         userAgent: req.headers['user-agent'],
     });
 
@@ -7539,14 +6873,30 @@ const server = http.createServer(async (req, res) => {
         log('INFO', 'HTTP', `#${reqId} ${res.statusCode} (${elapsed}ms)`);
     });
 
+    // Before anything else: is this our own page (or a command-line client), or
+    // some website using the visitor's browser to reach us?
+    const refused = netGuard.check(req);
+    if (refused) {
+        log('WARN', 'GUARD', `#${reqId} Refused: ${refused.reason}`);
+        req.resume();
+        res.writeHead(refused.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ error: { message: refused.reason, type: 'origin_refused' } }));
+        return;
+    }
+    const corsOrigin = netGuard.corsOrigin(req);
+    if (corsOrigin) {
+        res.setHeader('Access-Control-Allow-Origin', corsOrigin);
+        res.setHeader('Vary', 'Origin');
+    }
+
     if (req.method === 'OPTIONS') {
         log('DEBUG', 'HTTP', `#${reqId} CORS preflight`);
-        res.writeHead(204, {
-            'Access-Control-Allow-Origin': '*',
-            'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-            'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-LM-Target',
-            'Access-Control-Max-Age': '86400',
-        });
+        if (corsOrigin) {
+            res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+            res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-LM-Target, X-Generation-Id, X-Chat-Id, Last-Event-ID');
+            res.setHeader('Access-Control-Max-Age', '86400');
+        }
+        res.writeHead(204);
         res.end();
         return;
     }
@@ -7617,7 +6967,6 @@ const server = http.createServer(async (req, res) => {
                 'Cache-Control': 'no-cache, no-transform',
                 'Connection': 'keep-alive',
                 'X-Accel-Buffering': 'no',
-                'Access-Control-Allow-Origin': '*',
             });
             try { res.socket?.setNoDelay(true); } catch {}
             try { res.write(':ok\n\n'); } catch {}
@@ -7625,6 +6974,10 @@ const server = http.createServer(async (req, res) => {
                 try {
                     if (frame.type === 'data') res.write(`id: ${frame.seq}\nevent: data\ndata: ${frame.data}\n\n`);
                     else res.write(`id: ${frame.seq}\nevent: ${frame.type}\ndata: ${JSON.stringify(frame.data)}\n\n`);
+                    // The last frame. Leaving the response open kept one browser
+                    // connection busy per model round, and after the sixth the
+                    // browser had none left: every further request just waited.
+                    if (frame.type === 'end') res.end();
                 } catch { /* client vanished; close handler unsubscribes */ }
             };
             const session = durableStream.get(id);
@@ -7639,7 +6992,7 @@ const server = http.createServer(async (req, res) => {
             if (durableStream.TERMINAL.has(session.status)) { res.end(); return; }
             const ka = setInterval(() => { try { res.write(':ka\n\n'); } catch {} }, 15000);
             if (ka.unref) ka.unref();
-            req.on('close', () => { clearInterval(ka); unsubscribe(); });   // detach ONLY — never aborts the generation
+            res.on('close', () => { clearInterval(ka); unsubscribe(); });   // detach ONLY — never aborts the generation
             return;
         }
 
@@ -7770,6 +7123,16 @@ const server = http.createServer(async (req, res) => {
             log('ERROR', 'MEMORY', `#${reqId} Unhandled error: ${err.message}`);
             if (!res.headersSent) jsonRes(res, 500, { error: err.message });
         });
+        return;
+    }
+
+    // Which of these calls delete, kill or format something? The browser asks
+    // before it runs them, so the question can be put to the user.
+    if (req.url === '/api/tools/check' && req.method === 'POST') {
+        readJsonBody(req).then((body) => {
+            const calls = Array.isArray(body?.calls) ? body.calls.slice(0, 64) : [];
+            jsonRes(res, 200, { results: calls.map(c => destructive(String(c?.name || ''), c?.args)) });
+        }).catch((e) => { if (!res.headersSent) jsonRes(res, 400, { error: e.message }); });
         return;
     }
 
@@ -8028,9 +7391,10 @@ function bannerRow(label, value) {
     console.log(`  ║${text.padEnd(46)}║`);
 }
 
-server.listen(PORT, '0.0.0.0', () => {
+server.listen(PORT, BIND_HOST, () => {
     const levelName = Object.keys(LOG_LEVELS).find(k => LOG_LEVELS[k] === LOG_LEVEL) || 'DEBUG';
-    const authMode = AUTH_ENABLED ? 'password' : 'disabled (local only)';
+    const localOnly = isLocalBind(BIND_HOST);
+    const authMode = AUTH_ENABLED ? 'password' : localOnly ? 'none (this computer only)' : 'NONE — open to network';
 
     console.log('');
     console.log('  ╔══════════════════════════════════════════════╗');
@@ -8038,7 +7402,7 @@ server.listen(PORT, '0.0.0.0', () => {
     console.log('  ║        local-first agent runtime             ║');
     console.log('  ╠══════════════════════════════════════════════╣');
     bannerRow('Open:', `http://localhost:${PORT}`);
-    bannerRow('Network:', `http://<your-ip>:${PORT}`);
+    bannerRow('Network:', localOnly ? 'off (set SITE_PW to allow)' : `http://<your-ip>:${PORT}`);
     console.log('  ║                                              ║');
     bannerRow('Model:', LLM_TARGET);
     bannerRow('Proxy:', `${PROXY_PATH}/* → the model backend`);
@@ -8062,8 +7426,8 @@ server.listen(PORT, '0.0.0.0', () => {
         pid: process.pid,
     });
 
-    if (!AUTH_ENABLED) {
-        log('WARN', 'AUTH', 'SITE_PW is not set — anyone who can reach this port gets a shell-capable agent. Set SITE_PW in .env before exposing this server beyond localhost.');
+    if (!AUTH_ENABLED && !localOnly) {
+        log('WARN', 'AUTH', `Listening on ${BIND_HOST} without a password: everyone on that network can read your files and run commands through this agent. Set SITE_PW in .env, or remove BIND_HOST.`);
     }
 
     // Probe the backend so you immediately know whether it is up — far more
@@ -8124,7 +7488,7 @@ server.on('error', (err) => {
         const busy = PORT;
         PORT = PORT + 1;
         console.log(`  Port ${busy} is in use — trying ${PORT}.`);
-        setImmediate(() => server.listen(PORT, '0.0.0.0'));
+        setImmediate(() => server.listen(PORT, BIND_HOST));
         return;
     }
     log('ERROR', 'SERVER', `Server error: ${err.message}`);

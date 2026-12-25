@@ -135,6 +135,8 @@ test('the agent loop executes a tool call end to end', async (t) => {
             PORT: String(port),
             LLM_BASE_URL: `http://127.0.0.1:${stub.port}`,
             TRICORDER_WORKSPACE: workspace,
+            HOME: workspace, // memory and logs belong to the test, not to whoever runs it
+            USERPROFILE: workspace,
             LOG_LEVEL: 'ERROR',
             SHELL_ENABLED: 'false',
             CODE_EXEC_ENABLED: 'false',
